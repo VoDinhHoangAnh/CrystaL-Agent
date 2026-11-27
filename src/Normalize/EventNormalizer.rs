@@ -135,6 +135,18 @@ fn parse_event_xml(xml: &str) -> Result<ParsedEvent, Box<dyn std::error::Error>>
                         })
                         .transpose()?;
                 }
+                if tag == "TimeCreated"
+                    && let Some(attr) = e
+                        .attributes()
+                        .flatten()
+                        .find(|a| a.key.local_name().as_ref() == b"SystemTime")
+                {
+                    system.insert(
+                        "SystemTime".into(),
+                        attr.decode_and_unescape_value(reader.decoder())?
+                            .into_owned(),
+                    );
+                }
                 stack.push(tag);
             }
             Event::Empty(e) => {

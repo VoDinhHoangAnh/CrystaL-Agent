@@ -1,4 +1,5 @@
 use std::{
+    collections::{HashMap, HashSet},
     error::Error,
     fs,
     sync::{
@@ -6,8 +7,164 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
+
+#[derive(Debug, PartialEq, Eq)]
+enum IngestFailure {
+    PrivacyValidation,
+    Archive,
+    Storage,
+}
+
+#[derive(Default)]
+struct ChannelFailures {
+    // Privacy rejection is latched until restart. Transient I/O gets at most three
+    // attempts, 30 seconds apart; later records in that source cannot leapfrog it.
+    entries: HashMap<String, (u8, Instant)>,
+}
+impl ChannelFailures {
+    fn from_store(store: &JsonStore) -> Self {
+        let mut failures = Self::default();
+        // Snapshot deltas cannot replay from a checkpoint. Persist their hold across
+        // restart until an operator has resolved the pending data and cleared health.
+        for health in store.stats().collectors {
+            if matches!(
+                health.collector_id.as_str(),
+                "snapshot.process" | "snapshot.network"
+            ) && health.status == "degraded"
+                && matches!(
+                    health.reason.as_str(),
+                    "privacy_validation" | "archive_error"
+                )
+            {
+                failures
+                    .entries
+                    .insert(health.collector_id, (3, Instant::now()));
+            }
+        }
+        failures
+    }
+    fn eligible(&self, source: &str) -> bool {
+        self.entries
+            .get(source)
+            .is_none_or(|(attempts, next)| *attempts < 3 && Instant::now() >= *next)
+    }
+    fn reject(
+        &mut self,
+        store: &mut JsonStore,
+        source: &str,
+        reason: &str,
+        permanent: bool,
+    ) -> Result<(), String> {
+        let previous = self.entries.get(source).map_or(0, |entry| entry.0);
+        self.entries.insert(
+            source.into(),
+            (
+                if permanent {
+                    3
+                } else {
+                    previous.saturating_add(1)
+                },
+                Instant::now() + Duration::from_secs(30),
+            ),
+        );
+        store.save_health(CollectorHealth {
+            collector_id: source.into(),
+            status: "degraded".into(),
+            reason: reason.into(),
+            events_seen: 0,
+            last_error: Some("source held; checkpoint not advanced".into()),
+        })
+    }
+    fn recovered(&mut self, store: &mut JsonStore, source: &str) -> Result<(), String> {
+        if self.entries.remove(source).is_some() {
+            store.save_health(CollectorHealth {
+                collector_id: source.into(),
+                status: "healthy".into(),
+                reason: "recovered".into(),
+                events_seen: 0,
+                last_error: None,
+            })?;
+        }
+        Ok(())
+    }
+}
+
+fn process_records(
+    store: &mut JsonStore,
+    graph: &mut ProcessGraph,
+    archive: &mut FileLogArchive,
+    records: Vec<RawEnvelope>,
+    cfg: &Config,
+    failures: &mut ChannelFailures,
+    stop: &AtomicBool,
+) -> Result<(), String> {
+    let mut held = HashSet::new();
+    for raw in records {
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        let source = raw.source.clone();
+        let snapshot = raw.snapshot;
+        if held.contains(&source) || !failures.eligible(&source) {
+            continue;
+        }
+        match ingest(store, graph, archive, raw, cfg) {
+            Ok(()) => failures.recovered(store, &source)?,
+            Err(IngestFailure::PrivacyValidation) => {
+                failures.reject(store, &source, "privacy_validation", true)?;
+                held.insert(source);
+            }
+            Err(IngestFailure::Archive) => {
+                // Snapshot deltas have no replay contract: hold the source until operator recovery.
+                failures.reject(store, &source, "archive_error", snapshot)?;
+                held.insert(source);
+            }
+            Err(IngestFailure::Storage) => {
+                return Err("storage writer failed; agent stopped for recovery".into());
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn process_event_batches(
+    store: &mut JsonStore,
+    graph: &mut ProcessGraph,
+    archive: &mut FileLogArchive,
+    batches: Vec<crate::Collector::ChannelBatch>,
+    cfg: &Config,
+    failures: &mut ChannelFailures,
+    stop: &AtomicBool,
+) -> Result<(), String> {
+    for batch in batches {
+        if !failures.eligible(&batch.channel) {
+            continue;
+        }
+        match batch.records {
+            Ok(records) => process_records(store, graph, archive, records, cfg, failures, stop)?,
+            Err(error) => {
+                let privacy = matches!(
+                    error,
+                    crate::Collector::CollectionFailure::PrivacyValidation
+                );
+                failures.reject(
+                    store,
+                    &batch.channel,
+                    if privacy {
+                        "privacy_validation"
+                    } else {
+                        "collection_error"
+                    },
+                    privacy,
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
 use uuid::Uuid;
 
 use crate::Repository::RepositoryReader;
@@ -56,6 +213,7 @@ pub fn run_until(cfg: Config, stop: Arc<AtomicBool>) -> Result<(), String> {
         .unwrap_or_else(|_| "unknown".into());
     store.ensure_agent(&agent_id, &host)?;
     let mut graph = ProcessGraph::default();
+    let mut failures = ChannelFailures::from_store(&store);
     println!(
         "CrystaL Agent starting\nagent_id={agent_id} version={}\ndata_dir={}\njson_state={}\nlog_dir={}\nlog_fallbacks={}\npolicy=observe-only",
         crate::Model::AGENT_VERSION,
@@ -81,48 +239,38 @@ pub fn run_until(cfg: Config, stop: Arc<AtomicBool>) -> Result<(), String> {
         }
         #[cfg(windows)]
         {
-            match crate::Collector::collect_event_logs(&cfg, &store, &agent_id, &stop) {
-                Ok(records) => {
-                    for raw in records {
-                        if stop.load(Ordering::Relaxed) {
-                            break;
-                        }
-                        if !ingest(&mut store, &mut graph, &mut log_archive, raw, &cfg)? {
-                            break;
-                        }
-                    }
-                }
-                Err(e) => {
-                    let _ = store.save_health(CollectorHealth {
-                        collector_id: "eventlog".into(),
-                        status: "degraded".into(),
-                        reason: "collection_error".into(),
-                        events_seen: 0,
-                        last_error: Some(e),
-                    });
-                }
-            }
+            let batches =
+                crate::Collector::collect_event_logs(&cfg, &store, &agent_id, &stop, |channel| {
+                    failures.eligible(channel)
+                });
+            process_event_batches(
+                &mut store,
+                &mut graph,
+                &mut log_archive,
+                batches,
+                &cfg,
+                &mut failures,
+                &stop,
+            )?;
             if stop.load(Ordering::Relaxed) {
                 break;
             }
-            if last_snapshot.elapsed() >= cfg.snapshot_every {
+            if last_snapshot.elapsed() >= cfg.snapshot_every && failures.eligible("snapshot") {
                 match crate::Collector::collect_snapshots(&cfg, &agent_id, &stop) {
                     Ok(records) => {
-                        for raw in records {
-                            if stop.load(Ordering::Relaxed) {
-                                break;
-                            }
-                            let _ = ingest(&mut store, &mut graph, &mut log_archive, raw, &cfg)?;
-                        }
+                        failures.recovered(&mut store, "snapshot")?;
+                        process_records(
+                            &mut store,
+                            &mut graph,
+                            &mut log_archive,
+                            records,
+                            &cfg,
+                            &mut failures,
+                            &stop,
+                        )?;
                     }
-                    Err(e) => {
-                        let _ = store.save_health(CollectorHealth {
-                            collector_id: "snapshot".into(),
-                            status: "degraded".into(),
-                            reason: "collection_error".into(),
-                            events_seen: 0,
-                            last_error: Some(e),
-                        });
+                    Err(_) => {
+                        failures.reject(&mut store, "snapshot", "collection_error", false)?;
                     }
                 }
                 last_snapshot = std::time::Instant::now();
@@ -142,10 +290,15 @@ fn ingest(
     log_archive: &mut FileLogArchive,
     raw: RawEnvelope,
     cfg: &Config,
-) -> Result<bool, String> {
+) -> Result<(), IngestFailure> {
+    store.writable().map_err(|_| IngestFailure::Storage)?;
     // Validate/sanitize every carrier before graph state, archive writes or checkpoints.
-    let mut n = crate::Normalize::normalize(&raw, cfg)?;
-    let raw = cfg.privacy_policy().sanitize(&raw)?;
+    let mut n =
+        crate::Normalize::normalize(&raw, cfg).map_err(|_| IngestFailure::PrivacyValidation)?;
+    let raw = cfg
+        .privacy_policy()
+        .sanitize(&raw)
+        .map_err(|_| IngestFailure::PrivacyValidation)?;
     let resolution = if let Some(p) = &n.process {
         let t = n.event_time.timestamp_millis();
         graph.resolve(
@@ -189,16 +342,14 @@ fn ingest(
         track_ip,
         ip_key,
     };
+    let input = cfg
+        .privacy_policy()
+        .sanitize(&input)
+        .map_err(|_| IngestFailure::PrivacyValidation)?;
     let archived = if store.category_log_written(&raw) {
         true
     } else {
-        match crate::Repository::LogArchive::append(log_archive, &input) {
-            Ok(()) => true,
-            Err(_) => {
-                eprintln!("category log archive warning: append failed; checkpoint held");
-                false
-            }
-        }
+        crate::Repository::LogArchive::append(log_archive, &input).is_ok()
     };
     let checkpoint = if archived && !raw.snapshot {
         raw.source_event_key
@@ -209,8 +360,14 @@ fn ingest(
     } else {
         None
     };
-    store.commit_event(raw, input, checkpoint, archived)?;
-    Ok(archived)
+    store
+        .commit_event(raw, input, checkpoint, archived)
+        .map_err(|_| IngestFailure::Storage)?;
+    if archived {
+        Ok(())
+    } else {
+        Err(IngestFailure::Archive)
+    }
 }
 
 pub fn status(cfg: &Config) -> Result<(), Box<dyn Error>> {
@@ -255,6 +412,260 @@ mod privacy_tests {
     use super::*;
     use serde_json::json;
 
+    fn test_config() -> Config {
+        let dir = std::env::temp_dir().join(format!("crystal-r2-isolation-{}", Uuid::new_v4()));
+        Config {
+            data_dir: dir.clone(),
+            json_path: dir.join("pbra.json"),
+            log_dir: dir.join("logs"),
+            fallback_log_dirs: vec![],
+            log_min_free_bytes: 0,
+            events_file: Default::default(),
+            event_groups: vec![],
+            snapshot_every: Duration::from_secs(30),
+            queue_size: 1,
+            collect_command_line: true,
+            redact_command_line: false,
+            raw_retention_days: 14,
+            normalized_retention_days: 30,
+            resolved_retention_days: 90,
+            track_medium: true,
+        }
+    }
+    fn event(source: &str, id: i64) -> RawEnvelope {
+        RawEnvelope {
+            event_id: format!("{source}-{id}"),
+            agent_id: "test".into(),
+            source: source.into(),
+            source_event_key: format!("{source}|{id}"),
+            payload: Some(json!({"process":{"pid":42,"command_line":"tool --version"}})),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn remediation_f04_privacy_holds_source_and_allows_independent_channels() {
+        let cfg = test_config();
+        let mut store = JsonStore::open_with_policy(&cfg.json_path, cfg.privacy_policy()).unwrap();
+        let mut graph = ProcessGraph::default();
+        let mut archive = FileLogArchive::new(cfg.log_dir.clone(), vec![], 0)
+            .with_privacy_policy(cfg.privacy_policy());
+        let mut failures = ChannelFailures::default();
+        let stop = AtomicBool::new(false);
+        let mut bad = event("bad", 2);
+        bad.xml = Some("<Event>uncommitted-fixture".into());
+        let mut snapshot = event("snapshot.process", 1);
+        snapshot.snapshot = true;
+        snapshot.payload = Some(json!({"process":{"pid":"invalid"}}));
+        let mut later_snapshot = event("snapshot.process", 2);
+        later_snapshot.snapshot = true;
+        let mut network = event("snapshot.network", 1);
+        network.snapshot = true;
+        let records = vec![
+            event("bad", 1),
+            bad.clone(),
+            event("bad", 3),
+            event("healthy", 7),
+            snapshot,
+            later_snapshot,
+            network,
+        ];
+        process_records(
+            &mut store,
+            &mut graph,
+            &mut archive,
+            records,
+            &cfg,
+            &mut failures,
+            &stop,
+        )
+        .unwrap();
+        assert_eq!(store.checkpoint("bad"), 1);
+        assert_eq!(store.checkpoint("healthy"), 7);
+        assert_eq!(store.stats().raw_count, 3);
+        assert!(!failures.eligible("bad"));
+        assert!(!failures.eligible("snapshot.process"));
+        assert!(!ChannelFailures::from_store(&store).eligible("snapshot.process"));
+        let before = fs::read(&cfg.json_path).unwrap();
+        for _ in 0..4 {
+            process_records(
+                &mut store,
+                &mut graph,
+                &mut archive,
+                vec![bad.clone(), event("bad", 3)],
+                &cfg,
+                &mut failures,
+                &stop,
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            fs::read(&cfg.json_path).unwrap(),
+            before,
+            "blocked source caused repeated health writes"
+        );
+        assert!(
+            !String::from_utf8(before)
+                .unwrap()
+                .contains("uncommitted-fixture")
+        );
+        assert!(
+            store
+                .stats()
+                .collectors
+                .iter()
+                .all(|health| health.reason == "privacy_validation")
+        );
+        drop(store);
+        fs::remove_dir_all(cfg.data_dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn remediation_f04_collection_failure_does_not_discard_other_batches() {
+        use crate::Collector::{ChannelBatch, CollectionFailure};
+        let cfg = test_config();
+        let mut store = JsonStore::open_with_policy(&cfg.json_path, cfg.privacy_policy()).unwrap();
+        let mut graph = ProcessGraph::default();
+        let mut archive = FileLogArchive::new(cfg.log_dir.clone(), vec![], 0)
+            .with_privacy_policy(cfg.privacy_policy());
+        let mut failures = ChannelFailures::default();
+        let batches = vec![
+            ChannelBatch {
+                channel: "before".into(),
+                records: Ok(vec![event("before", 1)]),
+            },
+            ChannelBatch {
+                channel: "malformed".into(),
+                records: Err(CollectionFailure::PrivacyValidation),
+            },
+            ChannelBatch {
+                channel: "denied".into(),
+                records: Err(CollectionFailure::Collection),
+            },
+            ChannelBatch {
+                channel: "after".into(),
+                records: Ok(vec![event("after", 2)]),
+            },
+        ];
+        process_event_batches(
+            &mut store,
+            &mut graph,
+            &mut archive,
+            batches,
+            &cfg,
+            &mut failures,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(store.checkpoint("before"), 1);
+        assert_eq!(store.checkpoint("after"), 2);
+        assert_eq!(store.checkpoint("malformed"), 0);
+        assert_eq!(store.checkpoint("denied"), 0);
+        assert_eq!(store.stats().raw_count, 2);
+        drop(store);
+        fs::remove_dir_all(cfg.data_dir).unwrap();
+    }
+
+    #[test]
+    fn remediation_f04_archive_retries_are_bounded_without_skipping() {
+        let cfg = test_config();
+        let mut store = JsonStore::open_with_policy(&cfg.json_path, cfg.privacy_policy()).unwrap();
+        fs::write(&cfg.log_dir, b"block").unwrap();
+        let mut graph = ProcessGraph::default();
+        let mut archive = FileLogArchive::new(cfg.log_dir.clone(), vec![], 0)
+            .with_privacy_policy(cfg.privacy_policy());
+        let mut failures = ChannelFailures::default();
+        let stop = AtomicBool::new(false);
+        for attempt in 1..=3 {
+            process_records(
+                &mut store,
+                &mut graph,
+                &mut archive,
+                vec![event("Sysmon", 1), event("Sysmon", 2)],
+                &cfg,
+                &mut failures,
+                &stop,
+            )
+            .unwrap();
+            assert_eq!(store.checkpoint("Sysmon"), 0);
+            assert_eq!(store.stats().raw_count, 1);
+            assert_eq!(failures.entries["Sysmon"].0, attempt);
+            assert!(!failures.eligible("Sysmon"));
+            failures.entries.get_mut("Sysmon").unwrap().1 = Instant::now();
+        }
+        let before = fs::read(&cfg.json_path).unwrap();
+        fs::remove_file(&cfg.log_dir).unwrap();
+        process_records(
+            &mut store,
+            &mut graph,
+            &mut archive,
+            vec![event("Sysmon", 2)],
+            &cfg,
+            &mut failures,
+            &stop,
+        )
+        .unwrap();
+        assert_eq!(fs::read(&cfg.json_path).unwrap(), before);
+        assert!(!cfg.log_dir.exists());
+        // Operator restart resets the circuit; replay starts at the held checkpoint.
+        let mut failures = ChannelFailures::default();
+        process_records(
+            &mut store,
+            &mut graph,
+            &mut archive,
+            vec![event("Sysmon", 1), event("Sysmon", 2)],
+            &cfg,
+            &mut failures,
+            &stop,
+        )
+        .unwrap();
+        assert_eq!(store.checkpoint("Sysmon"), 2);
+        assert_eq!(store.stats().raw_count, 2);
+        drop(store);
+        fs::remove_dir_all(cfg.data_dir).unwrap();
+    }
+
+    #[test]
+    fn remediation_f04_poisoned_storage_is_fatal_before_any_more_archive_writes() {
+        let cfg = test_config();
+        let mut store = JsonStore::open_with_policy(&cfg.json_path, cfg.privacy_policy()).unwrap();
+        let mut graph = ProcessGraph::default();
+        let mut archive = FileLogArchive::new(cfg.log_dir.clone(), vec![], 0)
+            .with_privacy_policy(cfg.privacy_policy());
+        fs::remove_file(&cfg.json_path).unwrap();
+        fs::create_dir(&cfg.json_path).unwrap();
+        let result = process_records(
+            &mut store,
+            &mut graph,
+            &mut archive,
+            vec![event("Sysmon", 1), event("healthy", 2)],
+            &cfg,
+            &mut ChannelFailures::default(),
+            &AtomicBool::new(false),
+        );
+        assert!(result.is_err());
+        assert_eq!(store.stats().raw_count, 1);
+        let archive_before = fs::read(cfg.log_dir.join("Sysmon.log")).unwrap();
+        assert_eq!(
+            ingest(
+                &mut store,
+                &mut graph,
+                &mut archive,
+                event("Sysmon", 2),
+                &cfg
+            ),
+            Err(IngestFailure::Storage)
+        );
+        assert_eq!(
+            fs::read(cfg.log_dir.join("Sysmon.log")).unwrap(),
+            archive_before
+        );
+        assert!(store.save_checkpoint("healthy", 2).is_err());
+        drop(store);
+        fs::remove_dir_all(cfg.data_dir).unwrap();
+    }
+
     #[test]
     fn r2_ingest_holds_checkpoint_on_privacy_or_archive_failure_and_retries() {
         for collect_command_line in [false, true] {
@@ -296,18 +707,23 @@ mod privacy_tests {
             raw.xml = Some("<Event>R2_SYNTHETIC_SECRET".into());
             let error =
                 ingest(&mut store, &mut graph, &mut archive, raw.clone(), &cfg).unwrap_err();
-            assert!(error.starts_with("privacy:"));
-            assert!(!error.contains("R2_SYNTHETIC_SECRET"));
+            assert_eq!(error, IngestFailure::PrivacyValidation);
             assert_eq!(store.checkpoint("Sysmon"), 0);
             assert_eq!(fs::read(&cfg.json_path).unwrap(), before);
             assert!(!cfg.log_dir.exists());
             raw.xml = None;
             fs::write(&cfg.log_dir, b"block archive").unwrap();
-            assert!(!ingest(&mut store, &mut graph, &mut archive, raw.clone(), &cfg).unwrap());
+            assert_eq!(
+                ingest(&mut store, &mut graph, &mut archive, raw.clone(), &cfg),
+                Err(IngestFailure::Archive)
+            );
             assert_eq!(store.checkpoint("Sysmon"), 0);
             assert_eq!(store.stats().raw_count, 1);
             fs::remove_file(&cfg.log_dir).unwrap();
-            assert!(ingest(&mut store, &mut graph, &mut archive, raw, &cfg).unwrap());
+            assert_eq!(
+                ingest(&mut store, &mut graph, &mut archive, raw, &cfg),
+                Ok(())
+            );
             assert_eq!(store.checkpoint("Sysmon"), 42);
             assert_eq!(store.stats().raw_count, 1);
             let state = fs::read_to_string(&cfg.json_path).unwrap();

@@ -371,11 +371,8 @@ impl JsonStore {
     pub fn ensure_agent(&mut self, id: &str, host: &str) -> Result<(), String> {
         self.writable()?;
         let now = Utc::now();
-        if let Some(a) = self.doc.agents.iter_mut().find(|a| a.id == id) {
-            a.last_seen_at = now;
-            a.status = "running".into();
-        } else {
-            self.doc.agents.push(AgentRecord {
+        let candidate = self.privacy.sanitize_at_depth(
+            &AgentRecord {
                 id: id.into(),
                 host: host.into(),
                 os: std::env::consts::OS.into(),
@@ -383,7 +380,14 @@ impl JsonStore {
                 enrolled_at: now,
                 last_seen_at: now,
                 status: "running".into(),
-            });
+            },
+            2,
+        )?;
+        if let Some(a) = self.doc.agents.iter_mut().find(|a| a.id == candidate.id) {
+            a.last_seen_at = now;
+            a.status = "running".into();
+        } else {
+            self.doc.agents.push(candidate);
         }
         self.save()
     }
@@ -398,7 +402,7 @@ impl JsonStore {
         }
         result
     }
-    fn writable(&self) -> Result<(), String> {
+    pub(crate) fn writable(&self) -> Result<(), String> {
         if self.failed || self._writer_lock.is_none() {
             Err("writer unavailable after failed commit; drop and reopen to recover".into())
         } else {
@@ -665,16 +669,20 @@ impl JsonStore {
             .find(|e| e.entity_id == id)
             .ok_or("case not found")?;
         let from = entity.status.clone();
+        let transition = self.privacy.sanitize_at_depth(
+            &Transition {
+                id: Uuid::new_v4().to_string(),
+                entity_id: id.into(),
+                from,
+                to: "resolved".into(),
+                actor: "operator".into(),
+                reason: reason.into(),
+                at: Utc::now(),
+            },
+            2,
+        )?;
         entity.status = "resolved".into();
-        self.doc.transitions.push(Transition {
-            id: Uuid::new_v4().to_string(),
-            entity_id: id.into(),
-            from,
-            to: "resolved".into(),
-            actor: "operator".into(),
-            reason: reason.into(),
-            at: Utc::now(),
-        });
+        self.doc.transitions.push(transition);
         self.save()
     }
 }
@@ -794,6 +802,46 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("crystal-r1-{}", Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
         dir.join("pbra.json")
+    }
+
+    #[test]
+    fn remediation_f05_all_entity_state_is_unchanged_before_validation() {
+        let path = test_path();
+        let mut store = JsonStore::open(&path).unwrap();
+        store.ensure_agent("existing", "host").unwrap();
+        store.doc.tracked_entities.push(TrackedEntity {
+            entity_id: "case".into(),
+            status: "open".into(),
+            ..Default::default()
+        });
+        store.save().unwrap();
+        let mut rejected = 0;
+        for reason in std::iter::once("{\"token\":\"broken".to_owned())
+            .chain((55..66).map(|depth| format!("{}0{}", "[".repeat(depth), "]".repeat(depth))))
+        {
+            for operation in 0..3 {
+                let before = serde_json::to_vec(&store.doc).unwrap();
+                let disk = fs::read(&path).unwrap();
+                let result = match operation {
+                    0 => store.ensure_agent("new", &reason),
+                    1 => store.ensure_agent("existing", &reason),
+                    _ => store.close_case_inner("case", &reason),
+                };
+                if result.is_err() {
+                    rejected += 1;
+                    assert!(!store.failed, "validation poisoned writer");
+                    assert!(
+                        serde_json::to_vec(&store.doc).unwrap() == before,
+                        "validation mutated RAM"
+                    );
+                    assert!(fs::read(&path).unwrap() == disk, "validation mutated disk");
+                }
+            }
+        }
+        assert!(rejected >= 3);
+        store.save_checkpoint("healthy", 1).unwrap();
+        drop(store);
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
     #[test]

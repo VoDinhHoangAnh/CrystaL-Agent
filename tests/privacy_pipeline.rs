@@ -8,6 +8,443 @@ use crystal_agent::{
 use serde_json::json;
 use std::{fs, path::PathBuf, time::Duration};
 
+const ADV_SECRET: &str = "R2_ROUND2_SYNTHETIC_CANARY";
+const ADV_KEYS: &[&str] = &[
+    "DB_PASSWORD",
+    "PGPASSWORD",
+    "MYSQL_PWD",
+    "AWS_SECRET_ACCESS_KEY",
+    "GITHUB_TOKEN",
+    "AUTH_TOKEN",
+    "APP_API_KEY",
+    "OAUTH_CLIENT_SECRET",
+    "DB_CONNECTION_STRING",
+    "SecretKey",
+    "auth_token",
+    "api_token",
+    "github_token",
+    "bearer_token",
+    "openai_api_key",
+    "db_connection_string",
+    "rsa_private_key",
+    "service_credential",
+    "AuthToken",
+    "DbConnectionString",
+];
+
+#[test]
+fn remediation_f05_validation_does_not_poison_or_mutate() {
+    for close in [false, true] {
+        let dir =
+            std::env::temp_dir().join(format!("crystal-r2-validation-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("pbra.json");
+        let mut store = JsonStore::open(&path).unwrap();
+        let mut input = PersistInput {
+            normalized: crystal_agent::Normalize::normalize(&fixture(), &config(true)).unwrap(),
+            process_instance_id: "instance".into(),
+            track_process: true,
+            ..Default::default()
+        };
+        input.assessment.track = true;
+        store.persist(input).unwrap();
+        let before = fs::read(&path).unwrap();
+        let entity = store.stats().tracked[0].entity_id.clone();
+        let invalid = "{\"token\":\"unterminated";
+        let result = if close {
+            store.close_case(&entity, invalid)
+        } else {
+            store.ensure_agent("new-agent", invalid)
+        };
+        assert!(result.is_err());
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert_eq!(
+            store.stats().tracked.len(),
+            1,
+            "validation mutated entity state"
+        );
+        assert!(
+            store.save_checkpoint("healthy", 1).is_ok(),
+            "validation poisoned writer"
+        );
+        drop(store);
+        fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[test]
+fn remediation_f01_all_reviewed_carriers() {
+    let policy = config(true).privacy_policy();
+    let mut leaks = [0usize; 4];
+    for key in ADV_KEYS {
+        leaks[0] += usize::from(
+            Privacy::redact(&format!("{key}={ADV_SECRET}"))
+                .0
+                .contains(ADV_SECRET),
+        );
+        let safe = policy.sanitize(&json!({*key: ADV_SECRET})).unwrap();
+        leaks[1] += usize::from(safe.to_string().contains(ADV_SECRET));
+        let safe = policy
+            .xml(
+                &format!("<Root><Data Name=\"{key}\">{ADV_SECRET}</Data></Root>"),
+                0,
+            )
+            .unwrap();
+        leaks[2] += usize::from(safe.contains(ADV_SECRET));
+        let safe = policy
+            .xml(&format!("<Root {key}=\"{ADV_SECRET}\"/>"), 0)
+            .unwrap();
+        leaks[3] += usize::from(safe.contains(ADV_SECRET));
+    }
+    for sample in [
+        format!("--bearer={ADV_SECRET}"),
+        format!("bearer:{ADV_SECRET}"),
+        format!("redis://:{ADV_SECRET}@host:6379/0"),
+    ] {
+        leaks[0] += usize::from(Privacy::redact(&sample).0.contains(ADV_SECRET));
+    }
+    assert_eq!(
+        leaks, [0; 4],
+        "leak counts: text, JSON, XML named, XML attributes"
+    );
+}
+
+#[test]
+fn remediation_f02_windows_text_is_not_a_document() {
+    let mut failures = 0;
+    for (key, value) in [
+        ("Image", "[System Process]"),
+        ("SourceIp", "[::1]"),
+        ("CommandLine", "[Net.ServicePointManager]::SecurityProtocol"),
+        ("CommandLine", "{ Get-Process }"),
+        ("SubjectUserName", "&lt;unknown&gt;"),
+    ] {
+        let mut raw = fixture();
+        raw.payload = None;
+        raw.xml = Some(format!(
+            "<Event><System><EventID>1</EventID><EventRecordID>42</EventRecordID></System><EventData><Data Name=\"ProcessId\">42</Data><Data Name=\"{key}\">{value}</Data></EventData></Event>"
+        ));
+        match crystal_agent::Normalize::normalize(&raw, &config(true)) {
+            Err(_) => failures += 1,
+            Ok(normalized) => {
+                let dir = std::env::temp_dir()
+                    .join(format!("crystal-r2-windows-{}", uuid::Uuid::new_v4()));
+                let path = dir.join("pbra.json");
+                let mut store =
+                    JsonStore::open_with_policy(&path, config(true).privacy_policy()).unwrap();
+                let input = PersistInput {
+                    normalized,
+                    ..Default::default()
+                };
+                let mut archive = FileLogArchive::new(dir.join("logs"), vec![], 0)
+                    .with_privacy_policy(config(true).privacy_policy());
+                archive.append(&input).unwrap();
+                store
+                    .commit_event(raw, input, Some(("Sysmon".into(), 42)), true)
+                    .unwrap();
+                assert_eq!(store.checkpoint("Sysmon"), 42);
+                let doc: serde_json::Value =
+                    serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+                assert_eq!(
+                    doc["analyzed_events"][0]["data"]["normalized"]["windows"]["event_data"][key],
+                    value.replace("&lt;", "<").replace("&gt;", ">")
+                );
+                assert_eq!(doc["raw_events"][0]["envelope"]["event_id"], "synthetic-1");
+                drop(store);
+                fs::remove_dir_all(dir).unwrap();
+            }
+        }
+    }
+    assert_eq!(failures, 0, "valid Windows samples rejected");
+}
+
+#[test]
+fn remediation_f03_both_xml_collapse_cases() {
+    let policy = config(true).privacy_policy();
+    let mut collapses = 0;
+    for (computer, fields) in [
+        (
+            "host",
+            "\n<Data Name=\"TargetUserName\">secret</Data>\n<Data Name=\"ProcessId\">42</Data>\n<Data Name=\"Image\">cmd.exe</Data>\n",
+        ),
+        ("token", "<Data Name=\"ProcessId\">42</Data>"),
+    ] {
+        let xml = format!(
+            "<Event><System><Provider Name=\"Sysmon\"/><EventID>1</EventID><EventRecordID>42</EventRecordID><Channel>Sysmon</Channel><TimeCreated SystemTime=\"2026-11-27T00:00:00Z\"/><Computer>{computer}</Computer></System>\n<EventData>{fields}<Data Name=\"ProcessGuid\">{{00000000-0000-0000-0000-000000000042}}</Data></EventData></Event>"
+        );
+        let xml = if computer == "token" {
+            format!(
+                "<Event><System><Computer>token</Computer></System>\n<EventData>{fields}</EventData></Event>"
+            )
+        } else {
+            xml
+        };
+        let safe = policy.xml(&xml, 0).unwrap();
+        collapses += usize::from(
+            !safe.contains("<Data Name=\"ProcessId\">42</Data>") || !safe.contains("<System>"),
+        );
+    }
+    assert_eq!(collapses, 0, "independent XML fields collapsed");
+}
+
+#[test]
+fn remediation_f01_persisted_state_archive_temporary_and_cli() {
+    let dir = std::env::temp_dir().join(format!("crystal-r2-sinks-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&dir).unwrap();
+    let cfg = config(true);
+    let path = dir.join("pbra.json");
+    let mut store = JsonStore::open_with_policy(&path, cfg.privacy_policy()).unwrap();
+    let mut archive =
+        FileLogArchive::new(dir.join("logs"), vec![], 0).with_privacy_policy(cfg.privacy_policy());
+    let commands = ADV_KEYS
+        .iter()
+        .map(|key| format!("{key}={ADV_SECRET}"))
+        .chain([
+            format!("--bearer={ADV_SECRET}"),
+            format!("bearer:{ADV_SECRET}"),
+            format!("redis://:{ADV_SECRET}@host"),
+        ])
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut raw = fixture();
+    raw.xml = Some(format!(
+        "<Event><System><Provider Name=\"Sysmon\"/><EventID>1</EventID><EventRecordID>42</EventRecordID><Channel>Sysmon</Channel></System><EventData><Data Name=\"ProcessId\">42</Data><Data Name=\"CommandLine\">{commands}</Data>{}</EventData></Event>",
+        ADV_KEYS
+            .iter()
+            .map(|key| format!(
+                "<Data Name=\"{key}\">{ADV_SECRET}</Data><Entry {key}=\"{ADV_SECRET}\"/>"
+            ))
+            .collect::<String>()
+    ));
+    let mut payload = serde_json::Map::new();
+    for key in ADV_KEYS {
+        payload.insert((*key).into(), json!(ADV_SECRET));
+    }
+    raw.payload = Some(json!({"fields":payload}));
+    let normalized = crystal_agent::Normalize::normalize(&raw, &cfg).unwrap();
+    assert!(normalized.secret_indicator);
+    assert!(
+        !serde_json::to_string(&normalized)
+            .unwrap()
+            .contains(ADV_SECRET)
+    );
+    let input = PersistInput {
+        normalized,
+        process_instance_id: "instance".into(),
+        ..Default::default()
+    };
+    archive.append(&input).unwrap();
+    store
+        .commit_event(
+            raw.clone(),
+            input.clone(),
+            Some(("Sysmon".into(), 42)),
+            true,
+        )
+        .unwrap();
+    for file in [&path, &dir.join("logs/Sysmon.log")] {
+        assert!(
+            !fs::read_to_string(file).unwrap().contains(ADV_SECRET),
+            "persisted secret"
+        );
+    }
+    let bytes = fs::read(&path).unwrap();
+    for args in [&["process", "trace", "42"][..], &["status"][..]] {
+        let result = std::process::Command::new(env!("CARGO_BIN_EXE_crystal-agent"))
+            .args(args)
+            .env("PBRA_DATA_DIR", &dir)
+            .env("PBRA_COLLECT_CMDLINE", "true")
+            .env(
+                "PBRA_EVENTS_FILE",
+                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("events.yaml"),
+            )
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "CLI failed");
+        assert!(!String::from_utf8_lossy(&result.stdout).contains(ADV_SECRET));
+        assert!(!String::from_utf8_lossy(&result.stderr).contains(ADV_SECRET));
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+    }
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+    raw.event_id = "synthetic-43".into();
+    raw.source_event_key = "Sysmon|43".into();
+    let mut input = input;
+    input.normalized.event_id = raw.event_id.clone();
+    input.normalized.source_event_key = raw.source_event_key.clone();
+    assert!(
+        store
+            .commit_event(raw, input, Some(("Sysmon".into(), 43)), true)
+            .is_err()
+    );
+    assert!(
+        !fs::read_to_string(dir.join("pbra.json.tmp"))
+            .unwrap()
+            .contains(ADV_SECRET)
+    );
+    assert!(store.save_checkpoint("Sysmon", 44).is_err());
+    drop(store);
+    fs::remove_dir(&path).unwrap();
+    let recovered = JsonStore::open_with_policy(&path, cfg.privacy_policy()).unwrap();
+    assert_eq!(recovered.checkpoint("Sysmon"), 43);
+    drop(recovered);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn remediation_false_positives_and_windows_values_persist_with_identity() {
+    let dir = std::env::temp_dir().join(format!("crystal-r2-benign-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&dir).unwrap();
+    let cfg = config(true);
+    let path = dir.join("pbra.json");
+    let mut store = JsonStore::open_with_policy(&path, cfg.privacy_policy()).unwrap();
+    let mut archive =
+        FileLogArchive::new(dir.join("logs"), vec![], 0).with_privacy_policy(cfg.privacy_policy());
+    for (index, value) in [
+        "[System Process]",
+        "[::1]",
+        "[Net.ServicePointManager]::SecurityProtocol",
+        "{ Get-Process }",
+        "<unknown>",
+        "tokenizer=valid monkey=banana author=alice",
+        "https://host:8443/path",
+        "redis://host:6379/0",
+        "C:\\Windows\\System32\\cmd.exe",
+    ]
+    .iter()
+    .enumerate()
+    {
+        assert_eq!(Privacy::redact(value).0, *value);
+        let id = index as i64 + 1;
+        let raw = RawEnvelope {
+            event_id: format!("safe-{id}"),
+            agent_id: "agent-identity".into(),
+            source: "Sysmon".into(),
+            source_event_key: format!("Sysmon|{id}"),
+            payload: Some(
+                json!({"tokenizer":"valid", "monkey":"banana", "author":"alice", "process":{"pid":42,"command_line":value,"image_path":value}}),
+            ),
+            ..Default::default()
+        };
+        let normalized = crystal_agent::Normalize::normalize(&raw, &cfg).unwrap();
+        assert_eq!(normalized.event_id, raw.event_id);
+        assert_eq!(normalized.source_event_key, raw.source_event_key);
+        assert_eq!(normalized.event_time, raw.event_time);
+        assert_eq!(normalized.agent_id, raw.agent_id);
+        assert_eq!(
+            normalized.process.as_ref().unwrap().command_line.as_deref(),
+            Some(*value)
+        );
+        let input = PersistInput {
+            normalized,
+            ..Default::default()
+        };
+        archive.append(&input).unwrap();
+        store
+            .commit_event(raw, input, Some(("Sysmon".into(), id)), true)
+            .unwrap();
+        assert_eq!(store.checkpoint("Sysmon"), id);
+    }
+    let doc: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(doc["raw_events"].as_array().unwrap().len(), 9);
+    assert_eq!(
+        doc["raw_events"][0]["envelope"]["payload"]["tokenizer"],
+        "valid"
+    );
+    assert_eq!(
+        doc["analyzed_events"][0]["data"]["normalized"]["process"]["command_line"],
+        "[System Process]"
+    );
+    drop(store);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn remediation_xml_logical_fields_and_metadata_survive_round_trip() {
+    let policy = config(true).privacy_policy();
+    for field in [
+        format!("pass<![CDATA[word=]]>{ADV_SECRET}"),
+        format!("pass<b>word</b>={ADV_SECRET}"),
+        format!("password=first<fragment>{ADV_SECRET}</fragment>last"),
+    ] {
+        let xml = format!(
+            "<Event><System><Provider Name=\"Sysmon\"/><EventID>1</EventID><EventRecordID>42</EventRecordID><Channel>Sysmon</Channel><TimeCreated SystemTime=\"2026-11-27T00:00:00Z\"/><Computer>token</Computer></System>\n<EventData><Data Name=\"TargetUserName\">secret</Data>\n<Data Name=\"ProcessId\">42</Data><Data Name=\"ProcessGuid\">{{00000000-0000-0000-0000-000000000042}}</Data><Data Name=\"CommandLine\">{field}</Data></EventData><UserData><Custom><A>token</A>\n<B>42</B></Custom></UserData></Event>"
+        );
+        let safe = policy.xml(&xml, 0).unwrap();
+        assert!(!safe.contains(ADV_SECRET));
+        for expected in [
+            "<Event>",
+            "<System>",
+            "<EventID>1</EventID>",
+            "<EventRecordID>42</EventRecordID>",
+            "<Channel>Sysmon</Channel>",
+            "Name=\"Sysmon\"",
+            "<Computer>token</Computer>",
+            "SystemTime=\"2026-11-27T00:00:00Z\"",
+            "<Data Name=\"ProcessId\">42</Data>",
+            "<Data Name=\"ProcessGuid\">{00000000-0000-0000-0000-000000000042}</Data>",
+            "<Data Name=\"TargetUserName\">secret</Data>",
+            "<Custom><A>token</A>\n<B>42</B></Custom>",
+        ] {
+            assert!(
+                safe.contains(expected),
+                "XML metadata or independent field lost"
+            );
+        }
+        assert_eq!(policy.xml(&safe, 0).unwrap(), safe);
+        let mut raw = fixture();
+        raw.xml = Some(xml);
+        raw.payload = None;
+        let normalized = crystal_agent::Normalize::normalize(&raw, &config(true)).unwrap();
+        assert_eq!(normalized.windows.as_ref().unwrap().record_id, 42);
+        assert_eq!(normalized.process.as_ref().unwrap().pid, 42);
+        let dir =
+            std::env::temp_dir().join(format!("crystal-r2-xml-state-{}", uuid::Uuid::new_v4()));
+        let path = dir.join("pbra.json");
+        let mut store = JsonStore::open_with_policy(&path, policy).unwrap();
+        store
+            .commit_event(
+                raw,
+                PersistInput {
+                    normalized,
+                    ..Default::default()
+                },
+                Some(("Sysmon".into(), 42)),
+                true,
+            )
+            .unwrap();
+        let doc: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert!(
+            doc["raw_events"][0]["envelope"]["xml"].as_str().unwrap() == safe,
+            "persisted XML changed structure"
+        );
+        assert!(!doc.to_string().contains(ADV_SECRET));
+        assert_eq!(store.checkpoint("Sysmon"), 42);
+        drop(store);
+        fs::remove_dir_all(dir).unwrap();
+    }
+    for payload in [
+        json!("[System Process]"),
+        json!("{\"token\":\"broken"),
+        json!(42),
+    ] {
+        let mut raw = fixture();
+        raw.payload = Some(payload);
+        assert!(
+            policy.sanitize(&raw).is_err(),
+            "structural payload accepted arbitrary text"
+        );
+    }
+    for text in [
+        "{\"token\":\"broken",
+        "[{\"token\":",
+        "<Message>password=broken",
+        "<!DOCTYPE A><A/>",
+    ] {
+        assert!(policy.sanitize(&json!({"embedded":text})).is_err());
+    }
+}
+
 fn config(collect_command_line: bool) -> Config {
     Config {
         data_dir: PathBuf::new(),

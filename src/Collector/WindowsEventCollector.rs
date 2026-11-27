@@ -18,12 +18,24 @@ use crate::{
 
 static PREVIOUS_PROCESSES: OnceLock<Mutex<HashMap<i64, ProcessFacts>>> = OnceLock::new();
 
+#[derive(Clone, Copy, Debug)]
+pub enum CollectionFailure {
+    PrivacyValidation,
+    Collection,
+}
+
+pub struct ChannelBatch {
+    pub channel: String,
+    pub records: Result<Vec<RawEnvelope>, CollectionFailure>,
+}
+
 pub fn collect_event_logs(
     cfg: &Config,
     store: &JsonStore,
     agent_id: &str,
     stop: &AtomicBool,
-) -> Result<Vec<RawEnvelope>, String> {
+    eligible: impl Fn(&str) -> bool,
+) -> Vec<ChannelBatch> {
     let mut channels: HashMap<String, Vec<u32>> = HashMap::new();
     for group in &cfg.event_groups {
         let ids = channels.entry(group.channel.clone()).or_default();
@@ -38,58 +50,75 @@ pub fn collect_event_logs(
         if stop.load(Ordering::Relaxed) {
             break;
         }
-        let checkpoint = store.checkpoint(&channel);
-        let id_query = ids
-            .iter()
-            .map(|id| format!("EventID={id}"))
-            .collect::<Vec<_>>()
-            .join(" or ");
-        let xpath = if checkpoint > 0 {
-            format!("*[System[(EventRecordID > {checkpoint}) and ({id_query})]]")
-        } else {
-            format!("*[System[({id_query})]]")
-        };
-        let query = format!("/q:{xpath}");
-        let mut command = Command::new("wevtutil.exe");
-        command.args(["qe", &channel, &query, "/rd:false", "/c:500", "/f:xml"]);
-        let output = run_command_interruptible(command, stop)?;
-        if !output.status.success() {
-            let detail = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-            if detail.to_ascii_lowercase().contains("no events")
-                || detail.to_ascii_lowercase().contains("no matching events")
-            {
-                continue;
-            }
-            if detail.contains("15007") {
-                continue;
-            }
-            if detail.to_ascii_lowercase().contains("access is denied") {
-                return Err(format!("insufficient rights for {channel}"));
-            }
+        if !eligible(&channel) {
             continue;
         }
-        let text = String::from_utf8(output.stdout).map_err(|_| "invalid event batch encoding")?;
-        for xml in split_events(&text)? {
-            let (event_code, record_id, timestamp) = crate::Normalize::event_metadata(&xml)?;
-            if record_id <= checkpoint {
-                continue;
-            }
-            let event_time = timestamp.unwrap_or_else(Utc::now);
-            let event_uid = format!("{channel}:{record_id}:{event_code}");
-            out.push(RawEnvelope {
-                event_id: event_uid.clone(),
-                agent_id: agent_id.into(),
-                source: channel.clone(),
-                source_event_key: format!("{channel}|{record_id}"),
-                event_time,
-                observed_at: Utc::now(),
-                schema_version: SCHEMA_VERSION,
-                kind: "winevent".into(),
-                snapshot: false,
-                xml: Some(xml),
-                payload: None,
-            });
+        let records = collect_channel(&channel, &ids, store.checkpoint(&channel), agent_id, stop);
+        out.push(ChannelBatch { channel, records });
+    }
+    out
+}
+
+fn collect_channel(
+    channel: &str,
+    ids: &[u32],
+    checkpoint: i64,
+    agent_id: &str,
+    stop: &AtomicBool,
+) -> Result<Vec<RawEnvelope>, CollectionFailure> {
+    let mut out = Vec::new();
+    let id_query = ids
+        .iter()
+        .map(|id| format!("EventID={id}"))
+        .collect::<Vec<_>>()
+        .join(" or ");
+    let xpath = if checkpoint > 0 {
+        format!("*[System[(EventRecordID > {checkpoint}) and ({id_query})]]")
+    } else {
+        format!("*[System[({id_query})]]")
+    };
+    let query = format!("/q:{xpath}");
+    let mut command = Command::new("wevtutil.exe");
+    command.args(["qe", channel, &query, "/rd:false", "/c:500", "/f:xml"]);
+    let output =
+        run_command_interruptible(command, stop).map_err(|_| CollectionFailure::Collection)?;
+    if !output.status.success() {
+        let detail = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        if detail.to_ascii_lowercase().contains("no events")
+            || detail.to_ascii_lowercase().contains("no matching events")
+        {
+            return Ok(out);
         }
+        if detail.contains("15007") {
+            return Ok(out);
+        }
+        if detail.to_ascii_lowercase().contains("access is denied") {
+            return Err(CollectionFailure::Collection);
+        }
+        return Err(CollectionFailure::Collection);
+    }
+    let text = String::from_utf8(output.stdout).map_err(|_| CollectionFailure::Collection)?;
+    for xml in split_events(&text).map_err(|_| CollectionFailure::PrivacyValidation)? {
+        let (event_code, record_id, timestamp) = crate::Normalize::event_metadata(&xml)
+            .map_err(|_| CollectionFailure::PrivacyValidation)?;
+        if record_id <= checkpoint {
+            continue;
+        }
+        let event_time = timestamp.unwrap_or_else(Utc::now);
+        let event_uid = format!("{channel}:{record_id}:{event_code}");
+        out.push(RawEnvelope {
+            event_id: event_uid.clone(),
+            agent_id: agent_id.into(),
+            source: channel.into(),
+            source_event_key: format!("{channel}|{record_id}"),
+            event_time,
+            observed_at: Utc::now(),
+            schema_version: SCHEMA_VERSION,
+            kind: "winevent".into(),
+            snapshot: false,
+            xml: Some(xml),
+            payload: None,
+        });
     }
     Ok(out)
 }

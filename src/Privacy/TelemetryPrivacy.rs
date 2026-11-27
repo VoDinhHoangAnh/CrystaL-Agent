@@ -19,8 +19,17 @@ pub struct PrivacyPolicy {
 
 impl PrivacyPolicy {
     pub fn sanitize<T: Serialize + DeserializeOwned>(&self, input: &T) -> Result<T, String> {
+        self.sanitize_at_depth(input, 0)
+    }
+
+    /// Validate with the same nesting budget the value will have in its persisted carrier.
+    pub(crate) fn sanitize_at_depth<T: Serialize + DeserializeOwned>(
+        &self,
+        input: &T,
+        depth: usize,
+    ) -> Result<T, String> {
         let mut value = serde_json::to_value(input).map_err(|_| INVALID)?;
-        self.json(&mut value, 0)?;
+        self.json(&mut value, depth)?;
         serde_json::from_value(value).map_err(|_| INVALID.into())
     }
 
@@ -35,12 +44,30 @@ impl PrivacyPolicy {
                 && !trimmed.starts_with("[REDACTED]")
                 && !trimmed.starts_with("[OMITTED]")
         {
-            // Embedded JSON is parsed, including JSON escaped strings and nested arrays.
-            let mut value: Value = serde_json::from_str(trimmed).map_err(|_| INVALID)?;
-            self.json(&mut value, depth + 1)?;
-            return serde_json::to_string(&value).map_err(|_| INVALID.into());
+            if let Ok(mut value) = serde_json::from_str::<Value>(trimmed) {
+                self.json(&mut value, depth + 1)?;
+                return serde_json::to_string(&value).map_err(|_| INVALID.into());
+            }
+            // JSON syntax evidence, unlike PowerShell blocks, type names and IPv6 literals.
+            let body = trimmed[1..].trim_start();
+            if body.starts_with(['"', '{', '['])
+                || trimmed.starts_with('[')
+                    && (body.starts_with(|c: char| c.is_ascii_digit() || c == '-')
+                        || ["true", "false", "null"]
+                            .iter()
+                            .any(|s| body.starts_with(s)))
+            {
+                return Err(INVALID.into());
+            }
         }
-        if trimmed.starts_with('<') {
+        if trimmed.starts_with('<')
+            && (trimmed.contains("</")
+                || trimmed.contains("/>")
+                || trimmed.starts_with("<!")
+                || trimmed.starts_with("<?")
+                || trimmed.contains('=')
+                || trimmed.find('>').is_some_and(|end| end + 1 < trimmed.len()))
+        {
             return self.xml(text, depth + 1);
         }
         Ok(redact(text).0)
@@ -78,6 +105,15 @@ impl PrivacyPolicy {
                         );
                     } else if canonical_key(&key) == "xml" && value.is_string() {
                         value = Value::String(self.xml(value.as_str().ok_or(INVALID)?, depth + 1)?);
+                    } else if canonical_key(&key) == "payload" && !value.is_null() {
+                        // Payload is a structural carrier, including explicitly encoded JSON.
+                        if let Value::String(text) = &value {
+                            value = serde_json::from_str(text).map_err(|_| INVALID)?;
+                        }
+                        if !value.is_object() && !value.is_array() {
+                            return Err(INVALID.into());
+                        }
+                        self.json(&mut value, depth + 1)?;
                     } else if is_secret_key(&key) {
                         value = Value::String("[REDACTED]".into());
                     } else {
@@ -200,6 +236,16 @@ impl PrivacyPolicy {
             node.parts = vec![Part::Text("[REDACTED]".into())];
             return Ok(true);
         }
+        // Join original text before fragment redaction can remove a secret's label.
+        // Only a logical field can join inline markup; containers retain all fields.
+        if node.is_text_field() {
+            let text = node.text();
+            let safe = self.text(&text, depth + 1)?;
+            if safe != text {
+                node.parts = vec![Part::Text(safe)];
+                return Ok(true);
+            }
+        }
         let mut parts = vec![];
         for part in std::mem::take(&mut node.parts) {
             match part {
@@ -212,12 +258,6 @@ impl PrivacyPolicy {
             }
         }
         node.parts = parts;
-        // Check joined descendant text: entities, CDATA, comments and nested tags cannot split a secret.
-        let text = node.text();
-        let safe = redact(&text).0;
-        if safe != text {
-            node.parts = vec![Part::Text(safe)];
-        }
         Ok(true)
     }
 }
@@ -232,6 +272,41 @@ enum Part {
     Node(Node),
 }
 impl Node {
+    fn is_text_field(&self) -> bool {
+        let named = matches!(canonical_key(&self.name).as_str(), "data" | "message")
+            || is_command_line_key(&self.name)
+            || self
+                .attrs
+                .iter()
+                .any(|(key, _)| matches!(canonical_key(key).as_str(), "name" | "key"));
+        !matches!(
+            canonical_key(&self.name).as_str(),
+            "event" | "system" | "eventdata" | "userdata"
+        ) && self.parts.iter().all(|part| match part {
+            Part::Text(_) => true,
+            Part::Node(child) => {
+                (named
+                    || matches!(
+                        canonical_key(&child.name).as_str(),
+                        "b" | "i" | "em" | "strong" | "span" | "u" | "s" | "code"
+                    ))
+                    && child.is_inline()
+            }
+        })
+    }
+    fn is_inline(&self) -> bool {
+        !matches!(
+            canonical_key(&self.name).as_str(),
+            "event" | "system" | "eventdata" | "userdata" | "data" | "message"
+        ) && !self
+            .attrs
+            .iter()
+            .any(|(key, _)| matches!(canonical_key(key).as_str(), "name" | "key"))
+            && self.parts.iter().all(|part| match part {
+                Part::Text(_) => true,
+                Part::Node(child) => child.is_inline(),
+            })
+    }
     fn text(&self) -> String {
         self.parts
             .iter()
