@@ -41,6 +41,7 @@ Thumbs.db
 /docs/
 *.md
 !README.md
+!R2-PRIVACY-AUDIT.md
 
 # Rust build output
 target/

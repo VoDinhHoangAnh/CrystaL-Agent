@@ -11,7 +11,22 @@ use crate::{
 type EventFields = HashMap<String, String>;
 type ParsedEvent = (EventFields, EventFields);
 
-pub fn normalize(raw: &RawEnvelope, cfg: &Config) -> Normalized {
+pub(crate) fn event_metadata(xml: &str) -> Result<(i64, i64, Option<DateTime<Utc>>), String> {
+    let (system, _) = parse_event_xml(xml).map_err(|_| "invalid event XML metadata")?;
+    let record = num(&system, "EventRecordID");
+    if record <= 0 {
+        return Err("invalid event record ID; batch not acknowledged".into());
+    }
+    Ok((
+        num(&system, "EventID"),
+        record,
+        parse_time(get(&system, "SystemTime")),
+    ))
+}
+
+pub fn normalize(raw: &RawEnvelope, cfg: &Config) -> Result<Normalized, String> {
+    // Validate every raw carrier, even when normalization does not map it to typed facts.
+    let _: RawEnvelope = cfg.privacy_policy().sanitize(raw)?;
     let mut out = Normalized {
         event_id: raw.event_id.clone(),
         agent_id: raw.agent_id.clone(),
@@ -24,9 +39,9 @@ pub fn normalize(raw: &RawEnvelope, cfg: &Config) -> Normalized {
         snapshot: raw.snapshot,
         ..Default::default()
     };
-    if let Some(xml) = raw.xml.as_deref()
-        && let Ok((system, data)) = parse_event_xml(xml)
-    {
+    if let Some(xml) = raw.xml.as_deref() {
+        let (system, data) =
+            parse_event_xml(xml).map_err(|_| "privacy: invalid event XML; event not committed")?;
         let event_id = parse_number(system.get("EventID").map(String::as_str).unwrap_or(""));
         let event_fields = data
             .iter()
@@ -49,15 +64,15 @@ pub fn normalize(raw: &RawEnvelope, cfg: &Config) -> Normalized {
         map_event(&mut out, &system, &data, event_id);
     }
     if let Some(payload) = &raw.payload {
-        if let Some(value) = payload.get("process")
-            && let Ok(p) = serde_json::from_value::<ProcessFacts>(value.clone())
-        {
+        if let Some(value) = payload.get("process") {
+            let p = serde_json::from_value::<ProcessFacts>(value.clone())
+                .map_err(|_| "privacy: invalid process payload; event not committed")?;
             out.process = Some(p);
             out.event_type = "process".into();
         }
-        if let Some(value) = payload.get("network")
-            && let Ok(n) = serde_json::from_value::<NetworkFacts>(value.clone())
-        {
+        if let Some(value) = payload.get("network") {
+            let n = serde_json::from_value::<NetworkFacts>(value.clone())
+                .map_err(|_| "privacy: invalid network payload; event not committed")?;
             out.network = Some(n);
             if out.event_type.is_empty() {
                 out.event_type = "network".into();
@@ -83,12 +98,12 @@ pub fn normalize(raw: &RawEnvelope, cfg: &Config) -> Normalized {
                 .map(str::to_owned);
         }
     }
-    out
+    cfg.privacy_policy().sanitize(&out)
 }
 
 fn parse_event_xml(xml: &str) -> Result<ParsedEvent, Box<dyn std::error::Error>> {
     let mut reader = Reader::from_str(xml);
-    reader.config_mut().trim_text(true);
+    reader.config_mut().trim_text(false);
     let mut stack = Vec::<String>::new();
     let mut system = HashMap::new();
     let mut data = HashMap::new();
@@ -150,16 +165,16 @@ fn parse_event_xml(xml: &str) -> Result<ParsedEvent, Box<dyn std::error::Error>>
                 }
             }
             Event::Text(e) => {
-                let text = e.decode()?.into_owned();
-                if stack.iter().any(|s| s == "EventData")
-                    && let Some(key) = &current_name
-                {
-                    data.insert(key.clone(), text);
-                } else if stack.iter().any(|s| s == "System")
-                    && let Some(key) = stack.last()
-                {
-                    system.insert(key.clone(), text);
-                }
+                let text = e.xml_content()?.into_owned();
+                append_field(&stack, &current_name, &mut system, &mut data, &text);
+            }
+            Event::CData(e) => {
+                append_field(&stack, &current_name, &mut system, &mut data, &e.decode()?)
+            }
+            Event::GeneralRef(e) => {
+                let entity = format!("&{};", e.decode()?);
+                let text = quick_xml::escape::unescape(&entity)?;
+                append_field(&stack, &current_name, &mut system, &mut data, &text);
             }
             Event::End(e) => {
                 let tag = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
@@ -173,6 +188,24 @@ fn parse_event_xml(xml: &str) -> Result<ParsedEvent, Box<dyn std::error::Error>>
         }
     }
     Ok((system, data))
+}
+
+fn append_field(
+    stack: &[String],
+    name: &Option<String>,
+    system: &mut EventFields,
+    data: &mut EventFields,
+    text: &str,
+) {
+    if stack.iter().any(|s| s == "EventData")
+        && let Some(key) = name
+    {
+        data.entry(key.clone()).or_default().push_str(text);
+    } else if stack.iter().any(|s| s == "System")
+        && let Some(key) = stack.last()
+    {
+        system.entry(key.clone()).or_default().push_str(text);
+    }
 }
 
 fn map_event(

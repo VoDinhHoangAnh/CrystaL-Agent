@@ -3,7 +3,10 @@ use std::{env, error::Error, process};
 
 fn main() {
     if let Err(error) = entry() {
-        eprintln!("error: {error}");
+        eprintln!(
+            "error: {}",
+            crystal_agent::Privacy::redact(&error.to_string()).0
+        );
         process::exit(1);
     }
 }
@@ -44,7 +47,7 @@ fn entry() -> Result<(), Box<dyn Error>> {
             let selector = args
                 .next()
                 .ok_or("usage: crystal-agent process trace <PID|GUID>")?;
-            let repo = Store::JsonSnapshot::open(&cfg.json_path)?;
+            let repo = Store::JsonSnapshot::open_with_policy(&cfg.json_path, cfg.privacy_policy())?;
             let trace = Controller::Process::trace(&repo, &selector)?;
             println!("{}", serde_json::to_string_pretty(&trace)?);
             Ok(())
@@ -57,7 +60,7 @@ fn entry() -> Result<(), Box<dyn Error>> {
             usage();
             Ok(())
         }
-        other => Err(format!("unknown command: {other}").into()),
+        _ => Err("unknown command; use --help".into()),
     }
 }
 

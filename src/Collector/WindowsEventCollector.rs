@@ -68,26 +68,14 @@ pub fn collect_event_logs(
             }
             continue;
         }
-        let text = String::from_utf8_lossy(&output.stdout);
-        for xml in split_events(&text) {
-            let record_id = tag_value(&xml, "EventRecordID")
-                .and_then(|v| v.parse::<i64>().ok())
-                .unwrap_or(0);
+        let text = String::from_utf8(output.stdout).map_err(|_| "invalid event batch encoding")?;
+        for xml in split_events(&text)? {
+            let (event_code, record_id, timestamp) = crate::Normalize::event_metadata(&xml)?;
             if record_id <= checkpoint {
                 continue;
             }
-            let event_time = tag_value(&xml, "TimeCreated")
-                .and_then(|_| attribute_value(&xml, "SystemTime"))
-                .and_then(|v| {
-                    DateTime::parse_from_rfc3339(&v)
-                        .ok()
-                        .map(|d| d.with_timezone(&Utc))
-                })
-                .unwrap_or_else(Utc::now);
-            let event_uid = format!(
-                "{channel}:{record_id}:{}",
-                tag_value(&xml, "EventID").unwrap_or_default()
-            );
+            let event_time = timestamp.unwrap_or_else(Utc::now);
+            let event_uid = format!("{channel}:{record_id}:{event_code}");
             out.push(RawEnvelope {
                 event_id: event_uid.clone(),
                 agent_id: agent_id.into(),
@@ -111,7 +99,14 @@ pub fn collect_snapshots(
     agent_id: &str,
     stop: &AtomicBool,
 ) -> Result<Vec<RawEnvelope>, String> {
-    let script = r#"$p=@(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Select-Object ProcessId,ParentProcessId,ExecutablePath,CommandLine); $n=@(Get-NetTCPConnection -ErrorAction SilentlyContinue | Select-Object OwningProcess,LocalAddress,LocalPort,RemoteAddress,RemotePort,State); @{processes=$p;tcp=$n} | ConvertTo-Json -Depth 5 -Compress"#;
+    let process_fields = if cfg.collect_command_line {
+        "ProcessId,ParentProcessId,ExecutablePath,CommandLine"
+    } else {
+        "ProcessId,ParentProcessId,ExecutablePath"
+    };
+    let script = format!(
+        "$p=@(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Select-Object {process_fields}); $n=@(Get-NetTCPConnection -ErrorAction SilentlyContinue | Select-Object OwningProcess,LocalAddress,LocalPort,RemoteAddress,RemotePort,State); @{{processes=$p;tcp=$n}} | ConvertTo-Json -Depth 5 -Compress"
+    );
     let mut command = Command::new("powershell.exe");
     command.args([
         "-NoProfile",
@@ -119,14 +114,14 @@ pub fn collect_snapshots(
         "-ExecutionPolicy",
         "Bypass",
         "-Command",
-        script,
+        &script,
     ]);
     let output = run_command_interruptible(command, stop)?;
     if !output.status.success() {
-        return Err(String::from_utf8_lossy(&output.stderr).trim().to_owned());
+        return Err("snapshot command failed; stderr omitted by privacy policy".into());
     }
     let value: Value = serde_json::from_slice(&output.stdout)
-        .map_err(|e| format!("parse PowerShell snapshot JSON: {e}"))?;
+        .map_err(|_| "invalid snapshot JSON; details omitted by privacy policy")?;
     let now = Utc::now();
     let processes = parse_processes(value.get("processes"), cfg);
     let network = parse_network(value.get("tcp"));
@@ -329,32 +324,84 @@ fn snapshot_process(agent_id: &str, p: &ProcessFacts, now: DateTime<Utc>) -> Raw
         payload: Some(json!({"process":p})),
     }
 }
-fn split_events(text: &str) -> Vec<String> {
+fn split_events(text: &str) -> Result<Vec<String>, String> {
+    use quick_xml::{Reader, events::Event};
+    const INVALID: &str = "invalid event XML batch; batch not acknowledged";
+    let mut reader = Reader::from_str(text);
+    let mut depth = 0usize;
+    let mut active = None;
     let mut result = Vec::new();
-    let mut cursor = 0;
-    while let Some(relative) = text[cursor..].find("<Event") {
-        let start = cursor + relative;
-        let Some(end_rel) = text[start..].find("</Event>") else {
-            break;
-        };
-        let end = start + end_rel + 8;
-        result.push(text[start..end].to_owned());
-        cursor = end;
+    loop {
+        let position = reader.buffer_position() as usize;
+        match reader.read_event().map_err(|_| INVALID)? {
+            Event::Start(e) => {
+                if e.local_name().as_ref() == b"Event" {
+                    if active.is_some() {
+                        return Err(INVALID.into());
+                    }
+                    active = Some((position, depth));
+                } else if active.is_none() && (depth != 0 || e.local_name().as_ref() != b"Events") {
+                    return Err(INVALID.into());
+                }
+                depth += 1;
+                if depth > 64 {
+                    return Err(INVALID.into());
+                }
+            }
+            Event::End(e) => {
+                depth = depth.checked_sub(1).ok_or(INVALID)?;
+                if e.local_name().as_ref() == b"Event" {
+                    let (start, level) = active.take().ok_or(INVALID)?;
+                    if level != depth {
+                        return Err(INVALID.into());
+                    }
+                    let xml = &text[start..reader.buffer_position() as usize];
+                    // Validate attributes, entities, DTD policy and all carriers before returning a batch.
+                    crate::Privacy::PrivacyPolicy {
+                        collect_command_line: true,
+                    }
+                    .xml(xml, 0)?;
+                    result.push(xml.to_owned());
+                }
+            }
+            Event::Empty(e) if active.is_none() => {
+                if e.local_name().as_ref() != b"Events" || depth != 0 {
+                    return Err(INVALID.into());
+                }
+            }
+            Event::Text(e) if active.is_none() => {
+                if !e.xml_content().map_err(|_| INVALID)?.trim().is_empty() {
+                    return Err(INVALID.into());
+                }
+            }
+            Event::DocType(_) => return Err(INVALID.into()),
+            Event::Eof => break,
+            _ => {}
+        }
     }
-    result
+    if depth != 0 || active.is_some() {
+        return Err(INVALID.into());
+    }
+    Ok(result)
 }
-fn tag_value(xml: &str, tag: &str) -> Option<String> {
-    let start_tag = format!("<{tag}>");
-    let end_tag = format!("</{tag}>");
-    let start = xml.find(&start_tag)? + start_tag.len();
-    let end = start + xml[start..].find(&end_tag)?;
-    Some(xml[start..end].trim().to_owned())
-}
-fn attribute_value(xml: &str, attr: &str) -> Option<String> {
-    let idx = xml.find("<TimeCreated")?;
-    let head = &xml[idx..xml[idx..].find('>')? + idx];
-    let key = format!("{attr}=\"");
-    let start = head.find(&key)? + key.len();
-    let end = start + head[start..].find('"')?;
-    Some(head[start..end].to_owned())
+
+#[cfg(test)]
+mod privacy_tests {
+    use super::*;
+
+    #[test]
+    fn r2_truncated_or_malformed_batch_is_not_silently_skipped() {
+        let event = "<Event><System><EventRecordID>42</EventRecordID></System></Event>";
+        assert_eq!(
+            split_events(&format!("<Events>{event}{event}</Events>"))
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(split_events(&format!("{event}{event}")).unwrap().len(), 2);
+        for tail in ["<Event>", "<Event><A></Event>", "<Unexpected/>"] {
+            assert!(split_events(&format!("{event}{tail}")).is_err());
+        }
+        assert!(crate::Normalize::event_metadata("<Event/>").is_err());
+    }
 }

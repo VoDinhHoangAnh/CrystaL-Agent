@@ -131,10 +131,7 @@ pub fn stop() -> Result<(), Box<dyn Error>> {
 fn sc(args: &[&str]) -> Result<(), Box<dyn Error>> {
     let output = Command::new("sc.exe").args(args).output()?;
     if !output.status.success() {
-        return Err(String::from_utf8_lossy(&output.stderr)
-            .trim()
-            .to_owned()
-            .into());
+        return Err("service command failed; stderr omitted by privacy policy".into());
     }
     Ok(())
 }

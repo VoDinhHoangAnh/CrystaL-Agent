@@ -15,6 +15,7 @@ pub struct FileLogArchive {
     primary_dir: PathBuf,
     fallback_dirs: Vec<PathBuf>,
     minimum_free_bytes: u64,
+    privacy: crate::Privacy::PrivacyPolicy,
 }
 
 #[derive(Serialize)]
@@ -37,7 +38,13 @@ impl FileLogArchive {
             primary_dir,
             fallback_dirs,
             minimum_free_bytes,
+            privacy: Default::default(),
         }
+    }
+
+    pub fn with_privacy_policy(mut self, policy: crate::Privacy::PrivacyPolicy) -> Self {
+        self.privacy = policy;
+        self
     }
 
     fn destinations(&self) -> Vec<&Path> {
@@ -54,6 +61,7 @@ impl FileLogArchive {
 
 impl LogArchive for FileLogArchive {
     fn append(&mut self, input: &PersistInput) -> Result<(), String> {
+        let input = self.privacy.sanitize(input)?;
         let category = category_for(&input.normalized);
         let dedupe_key = dedupe_key(
             &input.normalized.agent_id,

@@ -33,12 +33,13 @@ pub fn run(cfg: Config) -> Result<(), Box<dyn Error>> {
 
 pub fn run_until(cfg: Config, stop: Arc<AtomicBool>) -> Result<(), String> {
     fs::create_dir_all(&cfg.data_dir).map_err(|e| e.to_string())?;
-    let mut store = JsonStore::open(&cfg.json_path)?;
+    let mut store = JsonStore::open_with_policy(&cfg.json_path, cfg.privacy_policy())?;
     let mut log_archive = FileLogArchive::new(
         cfg.log_dir.clone(),
         cfg.fallback_log_dirs.clone(),
         cfg.log_min_free_bytes,
-    );
+    )
+    .with_privacy_policy(cfg.privacy_policy());
     let id_path = cfg.data_dir.join("agent-id");
     let agent_id = if id_path.is_file() {
         fs::read_to_string(&id_path)
@@ -142,7 +143,9 @@ fn ingest(
     raw: RawEnvelope,
     cfg: &Config,
 ) -> Result<bool, String> {
-    let mut n = crate::Normalize::normalize(&raw, cfg);
+    // Validate/sanitize every carrier before graph state, archive writes or checkpoints.
+    let mut n = crate::Normalize::normalize(&raw, cfg)?;
+    let raw = cfg.privacy_policy().sanitize(&raw)?;
     let resolution = if let Some(p) = &n.process {
         let t = n.event_time.timestamp_millis();
         graph.resolve(
@@ -191,8 +194,8 @@ fn ingest(
     } else {
         match crate::Repository::LogArchive::append(log_archive, &input) {
             Ok(()) => true,
-            Err(error) => {
-                eprintln!("category log archive warning: {error}");
+            Err(_) => {
+                eprintln!("category log archive warning: append failed; checkpoint held");
                 false
             }
         }
@@ -211,7 +214,7 @@ fn ingest(
 }
 
 pub fn status(cfg: &Config) -> Result<(), Box<dyn Error>> {
-    let store = crate::Store::JsonSnapshot::open(&cfg.json_path)?;
+    let store = crate::Store::JsonSnapshot::open_with_policy(&cfg.json_path, cfg.privacy_policy())?;
     let s = store.stats();
     println!(
         "logs_dir={} fallback_dirs={} minimum_free_bytes={}",
@@ -245,4 +248,78 @@ pub fn status(cfg: &Config) -> Result<(), Box<dyn Error>> {
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod privacy_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn r2_ingest_holds_checkpoint_on_privacy_or_archive_failure_and_retries() {
+        for collect_command_line in [false, true] {
+            let dir = std::env::temp_dir().join(format!("crystal-r2-ingest-{}", Uuid::new_v4()));
+            fs::create_dir_all(&dir).unwrap();
+            let cfg = Config {
+                data_dir: dir.clone(),
+                json_path: dir.join("pbra.json"),
+                log_dir: dir.join("logs"),
+                fallback_log_dirs: vec![],
+                log_min_free_bytes: 0,
+                events_file: Default::default(),
+                event_groups: vec![],
+                snapshot_every: Duration::from_secs(30),
+                queue_size: 1,
+                collect_command_line,
+                redact_command_line: false,
+                raw_retention_days: 14,
+                normalized_retention_days: 30,
+                resolved_retention_days: 90,
+                track_medium: true,
+            };
+            let mut store =
+                JsonStore::open_with_policy(&cfg.json_path, cfg.privacy_policy()).unwrap();
+            let mut graph = ProcessGraph::default();
+            let mut archive = FileLogArchive::new(cfg.log_dir.clone(), vec![], 0)
+                .with_privacy_policy(cfg.privacy_policy());
+            let mut raw = RawEnvelope {
+                event_id: "synthetic-42".into(),
+                agent_id: "test".into(),
+                source: "Sysmon".into(),
+                source_event_key: "Sysmon|42".into(),
+                payload: Some(
+                    json!({"process":{"pid":42,"command_line":"tool --password=R2_SYNTHETIC_SECRET"}}),
+                ),
+                ..Default::default()
+            };
+            let before = fs::read(&cfg.json_path).unwrap();
+            raw.xml = Some("<Event>R2_SYNTHETIC_SECRET".into());
+            let error =
+                ingest(&mut store, &mut graph, &mut archive, raw.clone(), &cfg).unwrap_err();
+            assert!(error.starts_with("privacy:"));
+            assert!(!error.contains("R2_SYNTHETIC_SECRET"));
+            assert_eq!(store.checkpoint("Sysmon"), 0);
+            assert_eq!(fs::read(&cfg.json_path).unwrap(), before);
+            assert!(!cfg.log_dir.exists());
+            raw.xml = None;
+            fs::write(&cfg.log_dir, b"block archive").unwrap();
+            assert!(!ingest(&mut store, &mut graph, &mut archive, raw.clone(), &cfg).unwrap());
+            assert_eq!(store.checkpoint("Sysmon"), 0);
+            assert_eq!(store.stats().raw_count, 1);
+            fs::remove_file(&cfg.log_dir).unwrap();
+            assert!(ingest(&mut store, &mut graph, &mut archive, raw, &cfg).unwrap());
+            assert_eq!(store.checkpoint("Sysmon"), 42);
+            assert_eq!(store.stats().raw_count, 1);
+            let state = fs::read_to_string(&cfg.json_path).unwrap();
+            let log = fs::read_to_string(cfg.log_dir.join("Sysmon.log")).unwrap();
+            assert!(!state.contains("R2_SYNTHETIC_SECRET"));
+            assert!(!log.contains("R2_SYNTHETIC_SECRET"));
+            if !collect_command_line {
+                assert!(!state.contains("tool --"));
+                assert!(!log.contains("tool --"));
+            }
+            drop(store);
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
 }

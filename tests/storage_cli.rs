@@ -4,12 +4,70 @@ fn command(dir: &Path, args: &[&str]) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_crystal-agent"))
         .args(args)
         .env("PBRA_DATA_DIR", dir)
+        .env("PBRA_COLLECT_CMDLINE", "false")
         .env(
             "PBRA_EVENTS_FILE",
             Path::new(env!("CARGO_MANIFEST_DIR")).join("events.yaml"),
         )
         .output()
         .unwrap()
+}
+
+#[test]
+fn r2_cli_trace_and_status_sanitize_legacy_content_without_writing() {
+    use crystal_agent::{
+        Model::{Normalized, PersistInput, ProcessFacts, RawEnvelope},
+        Store::JsonStore,
+    };
+    use serde_json::json;
+    let dir = std::env::temp_dir().join(format!("crystal-cli-r2-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("pbra.json");
+    let mut writer = JsonStore::open(&path).unwrap();
+    let raw = RawEnvelope {
+        event_id: "test".into(),
+        source_event_key: "System|42".into(),
+        ..Default::default()
+    };
+    let input = PersistInput {
+        normalized: Normalized {
+            event_id: "test".into(),
+            source_event_key: "System|42".into(),
+            process: Some(ProcessFacts {
+                pid: 42,
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        process_instance_id: "instance".into(),
+        ..Default::default()
+    };
+    writer.commit_event(raw, input, None, false).unwrap();
+    drop(writer);
+    let mut doc: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    doc["analyzed_events"][0]["data"]["normalized"]["process"]["command_line"] =
+        json!("R2_SYNTHETIC_COMMAND --password=R2_SYNTHETIC_SECRET");
+    doc["collectors"]["snapshot"] = json!({"collector_id":"snapshot","status":"degraded","events_seen":0,"last_error":"R2_UNLABELLED_STDERR_SECRET"});
+    let bytes = serde_json::to_vec(&doc).unwrap();
+    fs::write(&path, &bytes).unwrap();
+    for args in [&["process", "trace", "42"][..], &["status"][..]] {
+        let result = command(&dir, args);
+        assert!(result.status.success());
+        let out = String::from_utf8(result.stdout).unwrap();
+        let err = String::from_utf8(result.stderr).unwrap();
+        assert!(!out.contains("R2_SYNTHETIC"));
+        assert!(!out.contains("R2_UNLABELLED"));
+        assert!(!err.contains("R2_SYNTHETIC"));
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+    }
+    let result = command(&dir, &["process", "trace", "R2_UNLABELLED_STDERR_SECRET"]);
+    assert!(!result.status.success());
+    assert!(
+        !String::from_utf8(result.stderr)
+            .unwrap()
+            .contains("R2_UNLABELLED")
+    );
+    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

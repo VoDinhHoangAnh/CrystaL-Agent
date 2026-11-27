@@ -107,6 +107,7 @@ pub struct JsonStore {
     // Never unlink the lock file: doing so permits locking two different inodes.
     _writer_lock: Option<File>,
     failed: bool,
+    privacy: crate::Privacy::PrivacyPolicy,
 }
 
 /// Immutable committed snapshot; opening it never creates, deletes or repairs files.
@@ -115,14 +116,22 @@ pub struct JsonSnapshot {
 }
 impl JsonSnapshot {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, String> {
+        Self::open_with_policy(path, Default::default())
+    }
+    pub fn open_with_policy(
+        path: impl AsRef<Path>,
+        privacy: crate::Privacy::PrivacyPolicy,
+    ) -> Result<Self, String> {
         let path = path.as_ref().to_path_buf();
         let doc = read_document(&path)?.ok_or("no readable committed state")?;
+        let doc = privacy.sanitize(&doc)?;
         Ok(Self {
             inner: JsonStore {
                 path,
                 doc,
                 _writer_lock: None,
                 failed: false,
+                privacy,
             },
         })
     }
@@ -137,6 +146,12 @@ impl RepositoryReader for JsonSnapshot {
 }
 impl JsonStore {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, String> {
+        Self::open_with_policy(path, Default::default())
+    }
+    pub fn open_with_policy(
+        path: impl AsRef<Path>,
+        privacy: crate::Privacy::PrivacyPolicy,
+    ) -> Result<Self, String> {
         let requested = path.as_ref();
         let parent = requested
             .parent()
@@ -172,8 +187,25 @@ impl JsonStore {
             }
             (None, None) => (Document::default(), false),
         };
+        let doc = privacy.sanitize(&doc)?;
         if recover_tmp {
-            replace_file(&tmp, &path)?;
+            // Keep the recoverable R1 temporary state until a sanitized replacement is durable.
+            let mut recovery_name = path.as_os_str().to_os_string();
+            recovery_name.push(".privacy.tmp");
+            let recovery = PathBuf::from(recovery_name);
+            let data = serde_json::to_vec_pretty(&doc)
+                .map_err(|_| "privacy: recovery serialization failed")?;
+            let mut file = OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .open(&recovery)
+                .map_err(|e| e.to_string())?;
+            file.write_all(&data).map_err(|e| e.to_string())?;
+            file.sync_all().map_err(|e| e.to_string())?;
+            drop(file);
+            replace_file(&recovery, &path)?;
+            fs::remove_file(&tmp).map_err(|e| e.to_string())?;
         } else if tmp.exists() {
             fs::remove_file(&tmp).map_err(|e| format!("không xóa được file tạm cũ: {e}"))?;
         }
@@ -182,6 +214,7 @@ impl JsonStore {
             doc,
             _writer_lock: Some(writer_lock),
             failed: false,
+            privacy,
         };
         if !store.path.exists() {
             store.save()?;
@@ -190,6 +223,7 @@ impl JsonStore {
     }
     pub fn save_health(&mut self, health: CollectorHealth) -> Result<(), String> {
         self.writable()?;
+        let health = self.privacy.sanitize(&health)?;
         if self
             .doc
             .collectors
@@ -244,6 +278,14 @@ impl JsonStore {
         archive_written: bool,
     ) -> Result<(), String> {
         self.writable()?;
+        // Complete both transformations before mutating RAM or acknowledging a checkpoint.
+        let raw = self.privacy.sanitize(&raw)?;
+        let input = self.privacy.sanitize(&input)?;
+        if checkpoint.is_some() && !archive_written {
+            return Err(
+                "event checkpoint requires a durable category archive acknowledgement".into(),
+            );
+        }
         let mut changed = self.insert_raw(raw.clone());
         if archive_written
             && let Some(record) = self
@@ -364,6 +406,8 @@ impl JsonStore {
         }
     }
     fn save_inner(&mut self) -> Result<(), String> {
+        // Also protect legacy fields and non-event mutations before temporary serialization.
+        self.doc = self.privacy.sanitize(&self.doc)?;
         // Recovery ordering must survive a wall-clock correction backwards.
         let next = self
             .doc
@@ -459,6 +503,7 @@ impl Repository for JsonStore {
     }
     fn append_raw(&mut self, raw: RawEnvelope) -> Result<(), String> {
         self.writable()?;
+        let raw = self.privacy.sanitize(&raw)?;
         if self.insert_raw(raw) {
             self.save()
         } else {
@@ -467,6 +512,7 @@ impl Repository for JsonStore {
     }
     fn persist(&mut self, input: PersistInput) -> Result<(), String> {
         self.writable()?;
+        let input = self.privacy.sanitize(&input)?;
         if self.persist_record(input) {
             self.save()
         } else {
@@ -480,6 +526,11 @@ impl RepositoryReader for JsonStore {
         self.stats_inner()
     }
     fn trace_process(&self, selector: &str) -> Result<ProcessTrace, String> {
+        if selector.parse::<i64>().is_err()
+            && uuid::Uuid::parse_str(selector.trim_matches(['{', '}'])).is_err()
+        {
+            return Err("invalid process selector; expected PID or GUID".into());
+        }
         let mut trace = ProcessTrace {
             selector: selector.into(),
             ..Default::default()
@@ -518,7 +569,7 @@ impl RepositoryReader for JsonStore {
             }
         }
         if seeds.is_empty() {
-            return Err(format!("no process records found for {selector}"));
+            return Err("no process records found for selector".into());
         }
         for seed in seeds {
             let mut cursor = parent_map.get(&seed).cloned();
@@ -601,7 +652,7 @@ impl RepositoryReader for JsonStore {
         for f in &mut trace.tcp_flows {
             f.events.sort_by_key(|e| e.event_time);
         }
-        Ok(trace)
+        self.privacy.sanitize(&trace)
     }
 }
 impl JsonStore {

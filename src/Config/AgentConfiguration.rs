@@ -34,6 +34,12 @@ pub struct Config {
 }
 
 impl Config {
+    pub fn privacy_policy(&self) -> crate::Privacy::PrivacyPolicy {
+        crate::Privacy::PrivacyPolicy {
+            collect_command_line: self.collect_command_line,
+        }
+    }
+
     pub fn load() -> Result<Self, Box<dyn Error>> {
         load_dotenv();
         let events_file = find_events_file();
