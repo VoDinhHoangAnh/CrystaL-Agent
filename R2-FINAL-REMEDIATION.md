@@ -2,6 +2,8 @@
 
 Date: 2026-11-28. Branch: `fix/rust-r2-privacy-protection`.
 
+The initial F10-F12 remediation below was independently reviewed at `02611e798684734898e945fba1ffa40de98e4cb3`. The final section records the subsequent F13/F14 corrections and supersedes the initial quote-boundary and name-only XML classification behavior.
+
 ## Baseline and scope
 
 Entry HEAD was the reviewed baseline `2e326ef600492929b99bd72f0671f0f7c5e5faa6`; the worktree was clean. Read `D:\DACN\Agent\CrystaL-Rust-Review\R2-INDEPENDENT-REVIEW-V3.md` in full. Reviewer files were not modified.
@@ -84,3 +86,57 @@ The repository ignores `*.md`; this explicitly requested report is force-added b
 These are automated fixture/build results, not live Windows acceptance. Live Windows Event Log collection, CIM snapshots, SCM lifecycle, and physical power-loss acceptance were not performed. The existing bounded recognition policy and unknown/encoded credential limitations remain; this is not a general shell evaluator or universal DLP system.
 
 Stop at R2 handoff for independent review and Windows acceptance. No push, merge, or R3 work is authorized by this remediation. The final commit SHA and post-commit worktree status are supplied in the handoff response because this document cannot embed its own content-dependent commit SHA.
+
+## V4 follow-up: F13 and F14
+
+Entry HEAD: `02611e798684734898e945fba1ffa40de98e4cb3`; clean worktree on the same remediation branch. Read `D:\DACN\Agent\CrystaL-Rust-Review\R2-INDEPENDENT-REVIEW-V4.md`. The reviewer confirmed the 65-test baseline and F10-F12 closure in their reported scope, but withheld Windows acceptance for F13/F14. Reviewer workspace and isolated harness were not modified.
+
+### Reproduced before implementation changes
+
+Added four regression tests to `tests/privacy_v4.rs`, then ran `cargo test --locked --test privacy_v4 -j 1` against unchanged implementation: **0 passed, 4 failed**, exit 1.
+
+| Finding | Actual baseline evidence |
+|---|---|
+| F13 direct redaction | All 5 reported quoted credential cases leaked the synthetic canary. |
+| F13 full persistence | Leak counts were **[5, 5, 5]** for normalized events, `pbra.json`, and `Sysmon.log`, respectively, through normalize, archive append, and event commit. |
+| F14 arbitrary text | All 5 reported placeholder values were rejected. |
+| F14 Security Event 4688 | All 5 values, correctly XML-escaped in `SubjectUserName`, were rejected by normalization. |
+
+### Focused implementation changes
+
+- **F13:** A quote at value offset zero opens the credential; it cannot end the credential at zero length because of a surrounding quote. Quotes within bracketed credential values also belong to that value. Closing header quotes after an actual value continue to preserve adjacent arguments.
+- **F13:** Track the opening quote position when inspecting context. A double quote after the trailing backslash of a drive-qualified or UNC Windows path closes that path when followed by whitespace or the token end. Existing backslash/backtick escape handling for credential contents is retained.
+- **F14:** A known telemetry, secret, or command element name alone no longer establishes XML structure. Standalone placeholders and ordinary trailing text separated by whitespace pass through mandatory text redaction. Truncated known opening tags, immediately attached element bodies, attributes, self-closing tags, and closing tags still establish structural evidence. An immediate mismatched closing tag is validated and rejected, rather than treated as placeholder text. Unclosed secret elements such as `<Token>secret` also remain rejected.
+- Explicit XML and payload carriers still use strict validators. The malformed unescaped `<System>` child example is rejected; the real Windows string value uses `&lt;System&gt;` or CDATA in its XML carrier.
+
+Only the two privacy source files changed. No dependencies, storage/runtime/SCM logic, privacy pipeline redesign, or R3 changes. All 65 pre-existing tests and their assertions remain unchanged (`git diff --exit-code` against the entry SHA confirmed unchanged old test files, manifests, runtime, and storage source paths).
+
+### Added regression coverage
+
+Six tests in `tests/privacy_v4.rs` cover:
+
+- The five exact F13 cases and their actual normalized/state/archive bytes. Event IDs, record IDs, secret indicators, and checkpoint progress are checked.
+- 20 quoted credential/context combinations, including whitespace, escaped quotes, and encoded nested JSON; exact preservation of the Windows path or safe suffix and repeated-redaction stability.
+- 9 path/header combinations: drive, UNC, and extended Windows paths followed by Bearer, Basic, or API-key headers. Exact output retains the path and safe neighboring arguments.
+- 2 bracketed credential cases under unmatched enclosing quotes, preventing the outer quote from splitting structured credential values.
+- The five exact F14 cases through Security Event 4688 normalization, state commit, archive append, identity preservation, exact field preservation, and checkpoint advancement. The existing archive categorization writes these endpoint events to `Sysmon.log`.
+- 32 placeholder/name/suffix combinations and 96 combinations with adjacent CLI, JSON, or XML secrets. The placeholder and safe suffix survive; the secret does not. Explicit carriers, truncated tags, and malformed/mismatched XML remain rejected; complete embedded structured secrets remain protected.
+
+The expanded focused suite passed **6/6**. During test development, corrected the new test's archive filename assumption to the existing `Sysmon.log` categorization and encoded nested JSON quotes as actual escaped credential content. Added boundary tests also exposed bracketed-value truncation and mismatched-closing-tag acceptance. Final review added unclosed sensitive-element cases and reproduced their acceptance under an overly narrow assignment-body check; the final predicate retains strict validation for directly attached element content. These were corrected before restarting the final verification sequence. No existing test was weakened or changed.
+
+### Final V4 sequential verification
+
+Same Windows toolchain and agent Cargo cache as above, separate from the reviewer's isolated cache. The following commands completed sequentially on the final source:
+
+| Command | Exit | Result |
+|---|---:|---|
+| `cargo check --locked --all-targets -j 1` | 0 | PASS |
+| `cargo test --locked --all-targets -j 1` | 0 | **71 passed, 0 failed** |
+| `cargo fmt --all -- --check` | 0 | PASS |
+| `cargo clippy --locked --all-targets -j 1 -- -D warnings` | 0 | PASS, no warnings |
+| `cargo build --locked --release -j 1` | 0 | PASS (43.11 seconds) |
+| `git diff --check` | 0 | PASS |
+
+Totals: 27 library + 9 F10-F12 + 18 privacy pipeline + 8 prior R2 round-three + 6 F13/F14 + 3 CLI = 71 tests. Child-process probes are not double-counted. The full suite retains all 65 original tests without modification. Post-commit SHA and clean worktree status are supplied in the handoff response.
+
+Independent review and live Windows acceptance remain pending. No production/service acceptance, push, merge, or R3 work was performed. The recognizer remains a bounded privacy policy, not a universal shell parser.

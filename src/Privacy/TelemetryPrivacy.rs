@@ -362,18 +362,23 @@ fn has_xml_evidence(text: &str) -> bool {
     let closing = format!("</{name}");
     let has_closing = rest.match_indices(&closing).any(|(offset, _)| {
         rest[offset + closing.len()..].starts_with(|c: char| c.is_whitespace() || c == '>')
-    });
-    has_attribute
-        || opening.trim_end().ends_with('/')
-        || has_closing
-        // Known telemetry/secret elements retain fail-closed behavior when
-        // truncated, including the existing <Message>password=... regression.
-        || matches!(
-            canonical_key(name).as_str(),
-            "event" | "system" | "eventdata" | "userdata" | "data" | "message"
-        )
-        || is_secret_key(name)
-        || is_command_line_key(name)
+    }) || rest
+        .split_once('<')
+        .is_some_and(|(_, markup)| markup.starts_with('/'));
+    let known_element = matches!(
+        canonical_key(name).as_str(),
+        "event" | "system" | "eventdata" | "userdata" | "data" | "message"
+    ) || is_secret_key(name)
+        || is_command_line_key(name);
+    // A recognized name alone is also an ordinary Windows placeholder.
+    // Keep truncated tags and directly attached element bodies strict, without
+    // treating later prose/CLI assignments as part of the placeholder's body.
+    let truncated = known_element
+        && match rest.split_once('>') {
+            None => true,
+            Some((_, content)) => !content.is_empty() && !content.starts_with(char::is_whitespace),
+        };
+    has_attribute || opening.trim_end().ends_with('/') || has_closing || truncated
 }
 
 // Locate a complete embedded XML root without interpreting arbitrary trailing

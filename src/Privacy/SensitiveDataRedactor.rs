@@ -160,10 +160,26 @@ pub(crate) fn secret_span_containing(input: &str, offset: usize) -> Option<std::
 // quoted values consume the remainder, never exposing a credential suffix.
 fn quote_at(prefix: &str) -> Option<char> {
     let mut quote = None;
+    let mut quote_start = 0;
     let mut escaped = false;
     for (offset, ch) in prefix.char_indices() {
         if escaped {
             escaped = false;
+            // Windows directory arguments can end in a literal backslash.
+            // At their token boundary, the following quote closes the path.
+            let path = &prefix[quote_start..offset];
+            let windows_path = path.starts_with("\\\\")
+                || (path.starts_with(|c: char| c.is_ascii_alphabetic())
+                    && path.get(1..3) == Some(":\\"));
+            if ch == '"'
+                && quote == Some('"')
+                && path.ends_with('\\')
+                && windows_path
+                && (prefix[offset + 1..].is_empty()
+                    || prefix[offset + 1..].starts_with(char::is_whitespace))
+            {
+                quote = None;
+            }
         } else if matches!(ch, '\\' | '`') {
             escaped = true;
         } else if quote == Some(ch) {
@@ -174,6 +190,7 @@ fn quote_at(prefix: &str) -> Option<char> {
             && !(ch == '\'' && prefix[..offset].ends_with(char::is_alphanumeric))
         {
             quote = Some(ch);
+            quote_start = offset + ch.len_utf8();
         }
     }
     quote
@@ -196,7 +213,9 @@ fn value_end(value: &str, outer_quote: Option<char>) -> usize {
             if ch == active {
                 quote = None;
             }
-        } else if outer_quote == Some(ch) {
+        } else if offset > 0 && brackets == 0 && outer_quote == Some(ch) {
+            // Initial quotes and quotes inside bracketed values belong to the
+            // credential, even within cmd quotes or unmatched surrounding quotes.
             return offset;
         } else if matches!(ch, '"' | '\'') {
             quote = Some(ch);
