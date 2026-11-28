@@ -26,7 +26,8 @@ pub(crate) fn event_metadata(xml: &str) -> Result<(i64, i64, Option<DateTime<Utc
 
 pub fn normalize(raw: &RawEnvelope, cfg: &Config) -> Result<Normalized, String> {
     // Validate every raw carrier, even when normalization does not map it to typed facts.
-    let _: RawEnvelope = cfg.privacy_policy().sanitize(raw)?;
+    let protected: RawEnvelope = cfg.privacy_policy().sanitize(raw)?;
+    let mut original_command_secret = false;
     let mut out = Normalized {
         event_id: raw.event_id.clone(),
         agent_id: raw.agent_id.clone(),
@@ -39,7 +40,16 @@ pub fn normalize(raw: &RawEnvelope, cfg: &Config) -> Result<Normalized, String> 
         snapshot: raw.snapshot,
         ..Default::default()
     };
-    if let Some(xml) = raw.xml.as_deref() {
+    if let Some(xml) = protected.xml.as_deref() {
+        // Only derive the boolean risk signal from the original. Mapping values
+        // must use protected XML: flattening original nested fields loses labels.
+        if cfg.collect_command_line {
+            let (_, original_data) = parse_event_xml(raw.xml.as_deref().unwrap_or_default())
+                .map_err(|_| "privacy: invalid event XML; event not committed")?;
+            original_command_secret = original_data
+                .get("CommandLine")
+                .is_some_and(|command| Privacy::contains_secret(command));
+        }
         let (system, data) =
             parse_event_xml(xml).map_err(|_| "privacy: invalid event XML; event not committed")?;
         let event_id = parse_number(system.get("EventID").map(String::as_str).unwrap_or(""));
@@ -63,8 +73,16 @@ pub fn normalize(raw: &RawEnvelope, cfg: &Config) -> Result<Normalized, String> 
         out.event_type = "winevent".into();
         map_event(&mut out, &system, &data, event_id);
     }
-    if let Some(payload) = &raw.payload {
+    if let Some(payload) = &protected.payload {
         if let Some(value) = payload.get("process") {
+            original_command_secret = cfg.collect_command_line
+                && raw
+                    .payload
+                    .as_ref()
+                    .and_then(|payload| payload.get("process"))
+                    .and_then(|process| process.get("command_line"))
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(Privacy::contains_secret);
             let p = serde_json::from_value::<ProcessFacts>(value.clone())
                 .map_err(|_| "privacy: invalid process payload; event not committed")?;
             out.process = Some(p);
@@ -88,7 +106,7 @@ pub fn normalize(raw: &RawEnvelope, cfg: &Config) -> Result<Normalized, String> 
             if cfg.redact_command_line || found {
                 p.command_line = Some(safe);
             }
-            out.secret_indicator = found;
+            out.secret_indicator = found || original_command_secret;
         }
         if p.image_name.is_none() {
             p.image_name = p

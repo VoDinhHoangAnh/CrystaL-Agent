@@ -295,9 +295,8 @@ fn ingest(
     // Validate/sanitize every carrier before graph state, archive writes or checkpoints.
     let mut n =
         crate::Normalize::normalize(&raw, cfg).map_err(|_| IngestFailure::PrivacyValidation)?;
-    let raw = cfg
-        .privacy_policy()
-        .sanitize(&raw)
+    let raw = store
+        .validate_raw(&raw)
         .map_err(|_| IngestFailure::PrivacyValidation)?;
     let resolution = if let Some(p) = &n.process {
         let t = n.event_time.timestamp_millis();
@@ -342,16 +341,10 @@ fn ingest(
         track_ip,
         ip_key,
     };
-    let input = cfg
-        .privacy_policy()
-        .sanitize(&input)
+    let input = store
+        .validate_input(&input)
         .map_err(|_| IngestFailure::PrivacyValidation)?;
-    let archived = if store.category_log_written(&raw) {
-        true
-    } else {
-        crate::Repository::LogArchive::append(log_archive, &input).is_ok()
-    };
-    let checkpoint = if archived && !raw.snapshot {
+    let checkpoint = if !raw.snapshot {
         raw.source_event_key
             .rsplit_once('|')
             .and_then(|(channel, value)| {
@@ -360,6 +353,17 @@ fn ingest(
     } else {
         None
     };
+    if let Some((channel, record_id)) = &checkpoint {
+        store
+            .validate_checkpoint(channel, *record_id)
+            .map_err(|_| IngestFailure::PrivacyValidation)?;
+    }
+    let archived = if store.category_log_written(&raw) {
+        true
+    } else {
+        crate::Repository::LogArchive::append(log_archive, &input).is_ok()
+    };
+    let checkpoint = if archived { checkpoint } else { None };
     store
         .commit_event(raw, input, checkpoint, archived)
         .map_err(|_| IngestFailure::Storage)?;
@@ -411,6 +415,59 @@ pub fn status(cfg: &Config) -> Result<(), Box<dyn Error>> {
 mod privacy_tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn round3_depth_rejection_precedes_archive_and_contains_channel_failure() {
+        for candidate in 0..3 {
+            let cfg = test_config();
+            let mut store =
+                JsonStore::open_with_policy(&cfg.json_path, cfg.privacy_policy()).unwrap();
+            let mut graph = ProcessGraph::default();
+            let mut archive = FileLogArchive::new(cfg.log_dir.clone(), vec![], 0)
+                .with_privacy_policy(cfg.privacy_policy());
+            let before = fs::read(&cfg.json_path).unwrap();
+            let mut bad = event("bad", 1);
+            if candidate == 0 {
+                let mut value = json!("safe");
+                for _ in 0..60 {
+                    value = json!([value]);
+                }
+                bad.payload = Some(value);
+            } else if candidate == 1 {
+                // Fits RawEnvelope, exceeds the deeper normalized.source carrier.
+                bad.source = format!("{}0{}", "[".repeat(58), "]".repeat(58));
+                assert!(store.validate_raw(&bad).is_ok());
+            } else {
+                bad.source_event_key = "token|1".into();
+            }
+            assert!(matches!(
+                ingest(&mut store, &mut graph, &mut archive, bad.clone(), &cfg),
+                Err(IngestFailure::PrivacyValidation)
+            ));
+            assert!(fs::read(&cfg.json_path).unwrap() == before);
+            assert!(!cfg.log_dir.exists(), "rejected event reached archive");
+            assert_eq!(store.stats().raw_count, 0);
+            assert_eq!(store.checkpoint("bad"), 0);
+            let mut failures = ChannelFailures::default();
+            let stop = AtomicBool::new(false);
+            process_records(
+                &mut store,
+                &mut graph,
+                &mut archive,
+                vec![bad.clone(), bad, event("healthy", 9)],
+                &cfg,
+                &mut failures,
+                &stop,
+            )
+            .unwrap();
+            assert_eq!(store.stats().raw_count, 1);
+            assert_eq!(store.checkpoint("bad"), 0);
+            assert_eq!(store.checkpoint("healthy"), 9);
+            assert!(store.writable().is_ok());
+            drop(store);
+            fs::remove_dir_all(cfg.data_dir).unwrap();
+        }
+    }
 
     fn test_config() -> Config {
         let dir = std::env::temp_dir().join(format!("crystal-r2-isolation-{}", Uuid::new_v4()));

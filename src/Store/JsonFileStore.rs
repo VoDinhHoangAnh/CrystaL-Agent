@@ -94,6 +94,12 @@ fn schema_version() -> u32 {
     1
 }
 
+// Document -> collection -> record. RawEnvelope/PersistInput have one more
+// wrapper member. Keep all candidate validation (including runtime preflight)
+// here; boundary tests compare these rules to the actual serialized Document.
+const RECORD_DEPTH: usize = 2;
+const EVENT_DEPTH: usize = RECORD_DEPTH + 1;
+
 fn raw_record_matches(record: &RawRecord, event: &RawEnvelope) -> bool {
     record.envelope.event_id == event.event_id
         || (record.envelope.agent_id == event.agent_id
@@ -223,7 +229,15 @@ impl JsonStore {
     }
     pub fn save_health(&mut self, health: CollectorHealth) -> Result<(), String> {
         self.writable()?;
-        let health = self.privacy.sanitize(&health)?;
+        let health = self.privacy.sanitize_at_depth(&health, RECORD_DEPTH)?;
+        // The collector ID is also a map key in Document. Validate that context,
+        // including typed deserialization, before inserting anything into RAM.
+        let candidates = HashMap::from([(health.collector_id.clone(), health)]);
+        let candidates = self.privacy.sanitize_at_depth(&candidates, 1)?;
+        let health = candidates
+            .into_values()
+            .next()
+            .ok_or("invalid collector health")?;
         if self
             .doc
             .collectors
@@ -244,6 +258,7 @@ impl JsonStore {
     }
     pub fn save_checkpoint(&mut self, id: &str, record_id: i64) -> Result<(), String> {
         self.writable()?;
+        self.validate_checkpoint(id, record_id)?;
         if record_id <= self.checkpoint(id) {
             return Ok(());
         }
@@ -279,8 +294,11 @@ impl JsonStore {
     ) -> Result<(), String> {
         self.writable()?;
         // Complete both transformations before mutating RAM or acknowledging a checkpoint.
-        let raw = self.privacy.sanitize(&raw)?;
-        let input = self.privacy.sanitize(&input)?;
+        let raw = self.validate_raw(&raw)?;
+        let input = self.validate_input(&input)?;
+        if let Some((channel, record_id)) = &checkpoint {
+            self.validate_checkpoint(channel, *record_id)?;
+        }
         if checkpoint.is_some() && !archive_written {
             return Err(
                 "event checkpoint requires a durable category archive acknowledgement".into(),
@@ -329,6 +347,26 @@ impl JsonStore {
             processed_at: None,
         });
         true
+    }
+    pub(crate) fn validate_raw(&self, raw: &RawEnvelope) -> Result<RawEnvelope, String> {
+        self.privacy.sanitize_at_depth(raw, EVENT_DEPTH)
+    }
+    pub(crate) fn validate_input(&self, input: &PersistInput) -> Result<PersistInput, String> {
+        self.privacy.sanitize_at_depth(input, EVENT_DEPTH)
+    }
+    pub(crate) fn validate_checkpoint(&self, channel: &str, record_id: i64) -> Result<(), String> {
+        let candidate = HashMap::from([(
+            channel.to_owned(),
+            Checkpoint {
+                record_id,
+                updated_at: Utc::now(),
+            },
+        )]);
+        let safe = self.privacy.sanitize_at_depth(&candidate, 1)?;
+        if !safe.contains_key(channel) {
+            return Err("privacy: checkpoint identity could not be preserved".into());
+        }
+        Ok(())
     }
     fn persist_record(&mut self, input: PersistInput) -> bool {
         let key = (
@@ -381,7 +419,7 @@ impl JsonStore {
                 last_seen_at: now,
                 status: "running".into(),
             },
-            2,
+            RECORD_DEPTH,
         )?;
         if let Some(a) = self.doc.agents.iter_mut().find(|a| a.id == candidate.id) {
             a.last_seen_at = now;
@@ -507,7 +545,7 @@ impl Repository for JsonStore {
     }
     fn append_raw(&mut self, raw: RawEnvelope) -> Result<(), String> {
         self.writable()?;
-        let raw = self.privacy.sanitize(&raw)?;
+        let raw = self.validate_raw(&raw)?;
         if self.insert_raw(raw) {
             self.save()
         } else {
@@ -516,7 +554,7 @@ impl Repository for JsonStore {
     }
     fn persist(&mut self, input: PersistInput) -> Result<(), String> {
         self.writable()?;
-        let input = self.privacy.sanitize(&input)?;
+        let input = self.validate_input(&input)?;
         if self.persist_record(input) {
             self.save()
         } else {
@@ -679,7 +717,7 @@ impl JsonStore {
                 reason: reason.into(),
                 at: Utc::now(),
             },
-            2,
+            RECORD_DEPTH,
         )?;
         entity.status = "resolved".into();
         self.doc.transitions.push(transition);
@@ -797,6 +835,146 @@ impl JsonStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn round3_f09_effective_document_boundaries_are_atomic() {
+        // Below/at/above LIMIT=64, using the real Document as the oracle.
+        for operation in 0..5 {
+            let boundary = match operation {
+                1 | 3 => 58,
+                _ => 59,
+            };
+            for nesting in (boundary - 1)..=(boundary + 1) {
+                let path = test_path();
+                let mut store = JsonStore::open(&path).unwrap();
+                store.ensure_agent("existing", "host").unwrap();
+                store.save_checkpoint("Sysmon", 7).unwrap();
+                let before = serde_json::to_vec(&store.doc).unwrap();
+                let disk = fs::read(&path).unwrap();
+                let mut payload = serde_json::json!("safe");
+                for _ in 0..nesting {
+                    payload = serde_json::json!([payload]);
+                }
+                let embedded = format!("{}0{}", "[".repeat(nesting), "]".repeat(nesting));
+                let raw = RawEnvelope {
+                    event_id: "new".into(),
+                    agent_id: "existing".into(),
+                    source_event_key: "Sysmon|8".into(),
+                    payload: Some(payload),
+                    ..Default::default()
+                };
+                let input = PersistInput {
+                    process_instance_id: embedded.clone(),
+                    track_process: true,
+                    ..Default::default()
+                };
+                let health = CollectorHealth {
+                    collector_id: "healthy".into(),
+                    reason: embedded,
+                    ..Default::default()
+                };
+                let candidate = match operation {
+                    0 | 2 => Document {
+                        raw_events: vec![RawRecord {
+                            envelope: raw.clone(),
+                            processed: false,
+                            archive_written: false,
+                            processed_at: None,
+                        }],
+                        ..Default::default()
+                    },
+                    1 | 3 => Document {
+                        analyzed_events: vec![AnalyzedRecord {
+                            data: input.clone(),
+                        }],
+                        ..Default::default()
+                    },
+                    _ => Document {
+                        collectors: HashMap::from([("healthy".into(), health.clone())]),
+                        ..Default::default()
+                    },
+                };
+                let expected = store.privacy.sanitize(&candidate).is_ok();
+                assert_eq!(
+                    expected,
+                    nesting <= boundary,
+                    "fixture missed effective boundary"
+                );
+                let result = match operation {
+                    0 => store.append_raw(raw),
+                    1 => store.persist(input),
+                    2 => store.commit_event(
+                        raw,
+                        PersistInput::default(),
+                        Some(("Sysmon".into(), 8)),
+                        true,
+                    ),
+                    3 => store.commit_event(
+                        RawEnvelope::default(),
+                        input,
+                        Some(("Sysmon".into(), 8)),
+                        true,
+                    ),
+                    _ => store.save_health(health),
+                };
+                assert_eq!(result.is_ok(), expected, "candidate and Document disagree");
+                if !expected {
+                    assert!(
+                        serde_json::to_vec(&store.doc).unwrap() == before,
+                        "RAM mutated"
+                    );
+                    assert!(fs::read(&path).unwrap() == disk, "disk mutated");
+                    assert_eq!(store.checkpoint("Sysmon"), 7);
+                    assert!(!temporary_path(&path).exists());
+                    assert!(!path.with_extension("json.privacy.tmp").exists());
+                    assert!(!store.failed, "validation poisoned writer");
+                }
+                store.save_checkpoint("independent", 1).unwrap();
+                drop(store);
+                assert!(JsonSnapshot::open(&path).is_ok());
+                fs::remove_dir_all(path.parent().unwrap()).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn round3_dynamic_map_context_rejects_before_mutation() {
+        let path = test_path();
+        let mut store = JsonStore::open(&path).unwrap();
+        for id in ["token", "CommandLine", "token=synthetic"] {
+            for operation in 0..3 {
+                let before = serde_json::to_vec(&store.doc).unwrap();
+                let disk = fs::read(&path).unwrap();
+                let result = match operation {
+                    0 => store.save_health(CollectorHealth {
+                        collector_id: id.into(),
+                        ..Default::default()
+                    }),
+                    1 => store.save_checkpoint(id, 1),
+                    _ => store.commit_event(
+                        RawEnvelope::default(),
+                        PersistInput::default(),
+                        Some((id.into(), 1)),
+                        true,
+                    ),
+                };
+                // A redacted health identifier is safe and may be stored. Keys
+                // with secret/command semantics and changed checkpoint IDs reject.
+                if operation == 0 && id == "token=synthetic" {
+                    assert!(result.is_ok());
+                    continue;
+                }
+                assert!(result.is_err());
+                assert!(serde_json::to_vec(&store.doc).unwrap() == before);
+                assert!(fs::read(&path).unwrap() == disk);
+                assert!(!store.failed);
+                assert!(!temporary_path(&path).exists());
+            }
+        }
+        store.save_checkpoint("healthy", 1).unwrap();
+        drop(store);
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
 
     fn test_path() -> PathBuf {
         let dir = std::env::temp_dir().join(format!("crystal-r1-{}", Uuid::new_v4()));

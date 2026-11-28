@@ -37,40 +37,67 @@ impl PrivacyPolicy {
         if depth > LIMIT {
             return Err(INVALID.into());
         }
-        let trimmed = text.trim();
-        let guid = uuid::Uuid::parse_str(trimmed.trim_matches(['{', '}'])).is_ok();
-        if trimmed.starts_with('{') && !guid
-            || trimmed.starts_with('[')
-                && !trimmed.starts_with("[REDACTED]")
-                && !trimmed.starts_with("[OMITTED]")
-        {
-            if let Ok(mut value) = serde_json::from_str::<Value>(trimmed) {
+        // Arbitrary text has no document contract. Recognize complete JSON spans,
+        // including after log prefixes, rather than inferring a document from a token.
+        // Malformed object/member or array/composite syntax is rejected. Bracketed
+        // labels, dates, IPv6 and PowerShell type expressions remain protected text.
+        let mut result = String::new();
+        let mut copied = 0;
+        for (start, ch) in text.char_indices() {
+            if start < copied || !matches!(ch, '{' | '[' | '<') {
+                continue;
+            }
+            if let Some(span) = super::secret_span_containing(&text[copied..], start - copied) {
+                result.push_str(&redact(&text[copied..copied + span.start]).0);
+                result.push_str("[REDACTED]");
+                copied += span.end;
+                continue;
+            }
+            let tail = &text[start..];
+            if ch == '<' {
+                if tail.contains("</")
+                    || tail.contains("/>")
+                    || tail.starts_with("<!")
+                    || tail.starts_with("<?")
+                    || tail.contains('=')
+                    || tail.find('>').is_some_and(|end| end + 1 < tail.len())
+                {
+                    let length = xml_span_len(tail)?;
+                    result.push_str(&redact(&text[copied..start]).0);
+                    result.push_str(&self.xml(&tail[..length], depth + 1)?);
+                    copied = start + length;
+                }
+                continue;
+            }
+            let mut stream = serde_json::Deserializer::from_str(tail).into_iter::<Value>();
+            if let Some(Ok(mut value)) = stream.next() {
+                let original = value.clone();
                 self.json(&mut value, depth + 1)?;
-                return serde_json::to_string(&value).map_err(|_| INVALID.into());
-            }
-            // JSON syntax evidence, unlike PowerShell blocks, type names and IPv6 literals.
-            let body = trimmed[1..].trim_start();
-            if body.starts_with(['"', '{', '['])
-                || trimmed.starts_with('[')
-                    && (body.starts_with(|c: char| c.is_ascii_digit() || c == '-')
-                        || ["true", "false", "null"]
-                            .iter()
-                            .any(|s| body.starts_with(s)))
-            {
-                return Err(INVALID.into());
+                result.push_str(&redact(&text[copied..start]).0);
+                if value == original {
+                    // Safe structured text may also be an identifier or log prefix.
+                    // Preserve its spelling, including whitespace, when unchanged.
+                    result.push_str(&tail[..stream.byte_offset()]);
+                } else {
+                    result.push_str(&serde_json::to_string(&value).map_err(|_| INVALID)?);
+                }
+                copied = start + stream.byte_offset();
+            } else {
+                let body = tail[1..].trim_start();
+                let array_body = body.split(']').next().unwrap_or(body);
+                let scalar_array = array_body.split_once(',').is_some_and(|(first, _)| {
+                    matches!(
+                        serde_json::from_str::<Value>(first.trim()),
+                        Ok(Value::Number(_) | Value::Bool(_) | Value::Null)
+                    )
+                });
+                if body.starts_with(['"', '{', '[']) || ch == '[' && scalar_array {
+                    return Err(INVALID.into());
+                }
             }
         }
-        if trimmed.starts_with('<')
-            && (trimmed.contains("</")
-                || trimmed.contains("/>")
-                || trimmed.starts_with("<!")
-                || trimmed.starts_with("<?")
-                || trimmed.contains('=')
-                || trimmed.find('>').is_some_and(|end| end + 1 < trimmed.len()))
-        {
-            return self.xml(text, depth + 1);
-        }
-        Ok(redact(text).0)
+        result.push_str(&redact(&text[copied..]).0);
+        Ok(result)
     }
 
     fn json(&self, value: &mut Value, depth: usize) -> Result<(), String> {
@@ -103,7 +130,7 @@ impl PrivacyPolicy {
                         value = Value::String(
                             "collector error details omitted by privacy policy".into(),
                         );
-                    } else if canonical_key(&key) == "xml" && value.is_string() {
+                    } else if canonical_key(&key) == "xml" && !value.is_null() {
                         value = Value::String(self.xml(value.as_str().ok_or(INVALID)?, depth + 1)?);
                     } else if canonical_key(&key) == "payload" && !value.is_null() {
                         // Payload is a structural carrier, including explicitly encoded JSON.
@@ -199,15 +226,18 @@ impl PrivacyPolicy {
             return Err(INVALID.into());
         }
         let mut root = root.ok_or(INVALID)?;
-        if !self.node(&mut root, depth + 1)? {
+        if !self.protect_node(&mut root, depth + 1)? {
             return Err(INVALID.into());
         }
+        self.redact_node(&mut root, depth + 1)?;
         let mut writer = Writer::new(Vec::new());
         root.write(&mut writer)?;
         String::from_utf8(writer.into_inner()).map_err(|_| INVALID.into())
     }
 
-    fn node(&self, node: &mut Node, depth: usize) -> Result<bool, String> {
+    // First pass establishes structural protection for the entire tree. No text
+    // join can subsequently see an original secret/opted-out descendant value.
+    fn protect_node(&self, node: &mut Node, depth: usize) -> Result<bool, String> {
         let logical: Vec<&str> = node
             .attrs
             .iter()
@@ -236,29 +266,100 @@ impl PrivacyPolicy {
             node.parts = vec![Part::Text("[REDACTED]".into())];
             return Ok(true);
         }
-        // Join original text before fragment redaction can remove a secret's label.
-        // Only a logical field can join inline markup; containers retain all fields.
-        if node.is_text_field() {
-            let text = node.text();
-            let safe = self.text(&text, depth + 1)?;
-            if safe != text {
-                node.parts = vec![Part::Text(safe)];
-                return Ok(true);
-            }
-        }
         let mut parts = vec![];
         for part in std::mem::take(&mut node.parts) {
             match part {
                 Part::Node(mut child) => {
-                    if self.node(&mut child, depth + 1)? {
+                    if self.protect_node(&mut child, depth + 1)? {
                         parts.push(Part::Node(child));
                     }
                 }
-                Part::Text(text) => parts.push(Part::Text(self.text(&text, depth + 1)?)),
+                Part::Text(text) => parts.push(Part::Text(text)),
             }
         }
         node.parts = parts;
         Ok(true)
+    }
+
+    fn redact_node(&self, node: &mut Node, depth: usize) -> Result<(), String> {
+        let named = node.is_named_field();
+        let container = node.is_container();
+        let mut output = vec![];
+        let mut run = vec![];
+        for part in std::mem::take(&mut node.parts) {
+            let inline = !container
+                && match &part {
+                    Part::Text(_) => true,
+                    Part::Node(child) => child.is_inline(named),
+                };
+            if inline {
+                run.push(part);
+            } else {
+                self.redact_run(&mut run, &mut output, depth)?;
+                let mut part = part;
+                match &mut part {
+                    Part::Node(child) => self.redact_node(child, depth + 1)?,
+                    Part::Text(text) => *text = self.text(text, depth + 1)?,
+                }
+                output.push(part);
+            }
+        }
+        self.redact_run(&mut run, &mut output, depth)?;
+        node.parts = output;
+        Ok(())
+    }
+
+    fn redact_run(
+        &self,
+        run: &mut Vec<Part>,
+        output: &mut Vec<Part>,
+        depth: usize,
+    ) -> Result<(), String> {
+        if run.is_empty() {
+            return Ok(());
+        }
+        let text: String = run
+            .iter()
+            .map(|part| match part {
+                Part::Text(text) => text.clone(),
+                Part::Node(child) => child.text(),
+            })
+            .collect();
+        let safe = self.text(&text, depth + 1)?;
+        if safe != text {
+            // Retain markup and sanitized attributes. Replace the joined value
+            // once, clearing every original fragment so no suffix can survive.
+            let mut replacement = Some(safe);
+            replace_text(run, &mut replacement);
+        }
+        output.append(run);
+        Ok(())
+    }
+}
+
+// Locate a complete embedded XML root without interpreting arbitrary trailing
+// prose as part of that document. The extracted span is then strictly sanitized.
+fn xml_span_len(text: &str) -> Result<usize, String> {
+    let mut reader = Reader::from_str(text);
+    reader.config_mut().expand_empty_elements = true;
+    let mut depth = 0usize;
+    loop {
+        match reader.read_event().map_err(|_| INVALID)? {
+            Event::Start(_) => {
+                depth += 1;
+                if depth > LIMIT {
+                    return Err(INVALID.into());
+                }
+            }
+            Event::End(_) => {
+                depth = depth.checked_sub(1).ok_or(INVALID)?;
+                if depth == 0 {
+                    return Ok(reader.buffer_position() as usize);
+                }
+            }
+            Event::DocType(_) | Event::Eof => return Err(INVALID.into()),
+            _ => {}
+        }
     }
 }
 
@@ -272,39 +373,39 @@ enum Part {
     Node(Node),
 }
 impl Node {
-    fn is_text_field(&self) -> bool {
-        let named = matches!(canonical_key(&self.name).as_str(), "data" | "message")
+    fn is_named_field(&self) -> bool {
+        matches!(canonical_key(&self.name).as_str(), "data" | "message")
             || is_command_line_key(&self.name)
             || self
                 .attrs
                 .iter()
-                .any(|(key, _)| matches!(canonical_key(key).as_str(), "name" | "key"));
-        !matches!(
+                .any(|(key, _)| matches!(canonical_key(key).as_str(), "name" | "key"))
+    }
+    fn is_container(&self) -> bool {
+        matches!(
             canonical_key(&self.name).as_str(),
             "event" | "system" | "eventdata" | "userdata"
-        ) && self.parts.iter().all(|part| match part {
-            Part::Text(_) => true,
-            Part::Node(child) => {
-                (named
-                    || matches!(
-                        canonical_key(&child.name).as_str(),
-                        "b" | "i" | "em" | "strong" | "span" | "u" | "s" | "code"
-                    ))
-                    && child.is_inline()
-            }
-        })
+        )
     }
-    fn is_inline(&self) -> bool {
-        !matches!(
-            canonical_key(&self.name).as_str(),
-            "event" | "system" | "eventdata" | "userdata" | "data" | "message"
-        ) && !self
-            .attrs
-            .iter()
-            .any(|(key, _)| matches!(canonical_key(key).as_str(), "name" | "key"))
+    fn is_inline(&self, custom: bool) -> bool {
+        (custom
+            || matches!(
+                canonical_key(&self.name).as_str(),
+                "b" | "i" | "em" | "strong" | "span" | "u" | "s" | "code"
+            ))
+            && !is_secret_key(&self.name)
+            && !is_command_line_key(&self.name)
+            && !matches!(
+                canonical_key(&self.name).as_str(),
+                "event" | "system" | "eventdata" | "userdata" | "data" | "message"
+            )
+            && !self
+                .attrs
+                .iter()
+                .any(|(key, _)| matches!(canonical_key(key).as_str(), "name" | "key"))
             && self.parts.iter().all(|part| match part {
                 Part::Text(_) => true,
-                Part::Node(child) => child.is_inline(),
+                Part::Node(child) => child.is_inline(custom),
             })
     }
     fn text(&self) -> String {
@@ -336,6 +437,14 @@ impl Node {
             .write_event(Event::End(BytesEnd::new(&self.name)))
             .map_err(|_| INVALID)?;
         Ok(())
+    }
+}
+fn replace_text(parts: &mut [Part], replacement: &mut Option<String>) {
+    for part in parts {
+        match part {
+            Part::Text(text) => *text = replacement.take().unwrap_or_default(),
+            Part::Node(child) => replace_text(&mut child.parts, replacement),
+        }
     }
 }
 fn append_text(stack: &mut [Node], text: &str) -> Result<(), String> {

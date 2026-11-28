@@ -6,8 +6,6 @@ fn patterns() -> &'static Vec<Regex> {
     PATTERNS.get_or_init(|| {
         [
             r"(?s)-----BEGIN (?:[A-Z ]*PRIVATE KEY)-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)",
-            r#"(?i)\b(?:authorization|proxy-authorization)\s*[:=]?\s*(?:"(?:\\.|[^"\\])*(?:"|$)|'(?:\\.|[^'\\])*(?:'|$)|(?:bearer|basic)\s+(?:"(?:\\.|[^"\\])*(?:"|$)|'(?:\\.|[^'\\])*(?:'|$)|[^\s"']+))"#,
-            r#"(?i)\bbearer\s+(?:"(?:\\.|[^"\\])*(?:"|$)|'(?:\\.|[^'\\])*(?:'|$)|[^\s"']+)"#,
             r#"(?i)\b[a-z][a-z0-9+.-]*://[^\s/@:]*:[^\s/@]+@"#,
             r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b|\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,})\b|\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b",
         ].into_iter().map(|p| Regex::new(p).expect("constant privacy regex")).collect()
@@ -21,40 +19,24 @@ pub fn redact(input: &str) -> (String, bool) {
         found |= pattern.is_match(&safe);
         safe = pattern.replace_all(&safe, "[REDACTED]").into_owned();
     }
-    // Discover identifiers, then use the same classification as JSON and XML.
-    // A non-secret candidate never consumes its value, which may contain an assignment.
-    static ASSIGNMENT: OnceLock<Regex> = OnceLock::new();
-    let assignment = ASSIGNMENT.get_or_init(|| {
-        Regex::new(r#"(?i)\b([a-z][a-z0-9_.-]*)["']?(?:\s*[:=]\s*|\s+)"#)
-            .expect("constant assignment regex")
-    });
+    // Lex identifiers separately from separators and values. Whitespace alone is
+    // meaningful only for a CLI parameter or an explicit authorization scheme;
+    // ordinary words/usernames must never consume the next parameter's name.
     let mut output = String::new();
     let mut copied = 0;
-    for capture in assignment.captures_iter(&safe) {
-        let matched = capture.get(0).expect("assignment match");
-        if matched.start() < copied || !is_secret_key(&capture[1]) {
+    for matched in identifiers().find_iter(&safe) {
+        let key = matched.as_str();
+        if matched.start() < copied || !is_secret_key(key) {
             continue;
         }
-        let tail = &safe[matched.end()..];
-        let mut end = matched.end();
-        if let Some(quote @ ('"' | '\'')) = tail.chars().next() {
-            let mut escaped = false;
-            for (offset, ch) in tail.char_indices().skip(1) {
-                end = matched.end() + offset + ch.len_utf8();
-                if !escaped && ch == quote {
-                    break;
-                }
-                escaped = !escaped && ch == '\\';
-            }
-            end = end.max(matched.end() + 1);
-        } else {
-            end += tail
-                .find(|ch: char| ch.is_whitespace() || ch == '"' || ch == '\'')
-                .unwrap_or(tail.len());
-        }
-        if end == matched.end() {
+        let Some(start) = parameter_value_start(&safe, &matched) else {
+            continue;
+        };
+        let value = &safe[start..];
+        if value.is_empty() {
             continue;
         }
+        let end = parameter_value_end(&safe, start, key);
         output.push_str(&safe[copied..matched.start()]);
         output.push_str("[REDACTED]");
         copied = end;
@@ -62,6 +44,116 @@ pub fn redact(input: &str) -> (String, bool) {
     }
     output.push_str(&safe[copied..]);
     (output, found)
+}
+
+fn identifiers() -> &'static Regex {
+    static IDENTIFIER: OnceLock<Regex> = OnceLock::new();
+    IDENTIFIER.get_or_init(|| {
+        Regex::new(r"(?i)(?:--?|/)?[a-z0-9_][a-z0-9_.-]*").expect("constant identifier regex")
+    })
+}
+
+fn parameter_value_start(input: &str, matched: &regex::Match<'_>) -> Option<usize> {
+    let key = matched.as_str();
+    let tail = &input[matched.end()..];
+    let tail = tail.strip_prefix(['"', '\'']).unwrap_or(tail);
+    let rest = tail.trim_start();
+    let assigned = rest.starts_with([':', '=']);
+    let flag = key.starts_with(['-', '/'])
+        && (matched.start() == 0
+            || input[..matched.start()]
+                .ends_with(|c: char| c.is_whitespace() || matches!(c, '\'' | '"' | ';' | '(')));
+    let scheme = canonical_key(key) == "bearer" && input[..matched.start()].trim().is_empty();
+    let header = canonical_key(key).ends_with("authorization")
+        && rest
+            .split_whitespace()
+            .next()
+            .is_some_and(|s| s.eq_ignore_ascii_case("bearer") || s.eq_ignore_ascii_case("basic"));
+    if !assigned && !(tail.starts_with(char::is_whitespace) && (flag || scheme || header)) {
+        return None;
+    }
+    let value = if assigned {
+        rest[1..].trim_start()
+    } else {
+        rest
+    };
+    // Ambiguous/missing values do not stop scanning subsequent parameters.
+    if !assigned && value.starts_with(['-', '/']) {
+        return None;
+    }
+    Some(input.len() - value.len())
+}
+
+fn parameter_value_end(input: &str, start: usize, key: &str) -> usize {
+    let mut end = start + value_end(&input[start..]);
+    if canonical_key(key).ends_with("authorization")
+        && (input[start..end].eq_ignore_ascii_case("bearer")
+            || input[start..end].eq_ignore_ascii_case("basic"))
+    {
+        let credential = input[end..].trim_start();
+        if !credential.starts_with(['-', '/']) {
+            end = input.len() - credential.len() + value_end(credential);
+        }
+    }
+    end
+}
+
+// Before extracting an embedded document, protect any enclosing secret token or
+// parameter as a whole. Splitting a quoted value/URL/argument at a bracket would
+// discard the label and could expose its suffix on the next sanitization pass.
+pub(crate) fn secret_span_containing(input: &str, offset: usize) -> Option<std::ops::Range<usize>> {
+    for pattern in patterns() {
+        if let Some(matched) = pattern
+            .find_iter(input)
+            .find(|m| m.start() < offset && m.end() > offset)
+        {
+            return Some(matched.range());
+        }
+    }
+    identifiers()
+        .find_iter(input)
+        .take_while(|m| m.start() < offset)
+        .find_map(|matched| {
+            if !is_secret_key(matched.as_str()) {
+                return None;
+            }
+            let start = parameter_value_start(input, &matched)?;
+            let end = parameter_value_end(input, start, matched.as_str());
+            (start <= offset && end > offset).then_some(matched.start()..end)
+        })
+}
+
+// Bounded argument lexer, not a shell evaluator. Quotes and backslash/backtick
+// escapes are honored in both assigned and space-delimited values. Unterminated
+// quoted values consume the remainder, never exposing a credential suffix.
+fn value_end(value: &str) -> usize {
+    let mut quote = None;
+    let mut escaped = false;
+    let mut brackets = 0usize;
+    for (offset, ch) in value.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if matches!(ch, '\\' | '`') {
+            escaped = true;
+            continue;
+        }
+        if let Some(active) = quote {
+            if ch == active {
+                quote = None;
+            }
+        } else if matches!(ch, '"' | '\'') {
+            quote = Some(ch);
+        } else if matches!(ch, '[' | '{') {
+            brackets += 1;
+        } else if matches!(ch, ']' | '}') {
+            brackets = brackets.saturating_sub(1);
+        } else if ch.is_whitespace() && brackets == 0 {
+            return offset;
+        }
+    }
+    value.len()
 }
 
 pub fn contains_secret(input: &str) -> bool {
@@ -85,48 +177,29 @@ pub fn is_command_line_key(key: &str) -> bool {
 
 pub(crate) fn is_secret_key(key: &str) -> bool {
     let key = canonical_key(key);
-    matches!(
-        key.as_str(),
-        "password"
-            | "passwd"
-            | "pwd"
-            | "token"
-            | "accesstoken"
-            | "refreshtoken"
-            | "idtoken"
-            | "sessiontoken"
-            | "apikey"
-            | "clientsecret"
-            | "authorization"
-            | "proxyauthorization"
-            | "bearer"
-            | "secret"
-            | "credential"
-            | "credentials"
-            | "privatekey"
-            | "connectionstring"
-            | "cookie"
-            | "setcookie"
-            | "signature"
-            | "sig"
-            | "sharedaccesskey"
-            | "accountkey"
-            | "awssecretaccesskey"
-            | "awsaccesskeyid"
-            | "awssessiontoken"
-    ) || [
+    // All recognized families accept prefixes in every carrier. The policy is
+    // deliberately suffix based; words merely containing a family stay safe.
+    [
         "password",
         "passwd",
         "pwd",
-        "secret",
-        "secretkey",
-        "secretaccesskey",
         "token",
         "apikey",
-        "privatekey",
-        "connectionstring",
+        "authorization",
+        "bearer",
+        "secret",
         "credential",
         "credentials",
+        "privatekey",
+        "connectionstring",
+        "cookie",
+        "signature",
+        "sig",
+        "sharedaccesskey",
+        "accountkey",
+        "awsaccesskeyid",
+        "secretkey",
+        "secretaccesskey",
     ]
     .iter()
     .any(|suffix| key.ends_with(suffix))
