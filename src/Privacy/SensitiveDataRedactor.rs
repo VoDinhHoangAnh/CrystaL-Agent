@@ -63,7 +63,15 @@ fn parameter_value_start(input: &str, matched: &regex::Match<'_>) -> Option<usiz
         && (matched.start() == 0
             || input[..matched.start()]
                 .ends_with(|c: char| c.is_whitespace() || matches!(c, '\'' | '"' | ';' | '(')));
-    let scheme = canonical_key(key) == "bearer" && input[..matched.start()].trim().is_empty();
+    let scheme = key.eq_ignore_ascii_case("bearer")
+        && (matched.start() == 0
+            || input[..matched.start()].ends_with(|c: char| {
+                c.is_whitespace()
+                    || matches!(
+                        c,
+                        '\'' | '"' | ':' | ';' | ',' | '(' | '[' | '{' | '=' | '|' | '&'
+                    )
+            }));
     let header = canonical_key(key).ends_with("authorization")
         && rest
             .split_whitespace()
@@ -78,21 +86,45 @@ fn parameter_value_start(input: &str, matched: &regex::Match<'_>) -> Option<usiz
         rest
     };
     // Ambiguous/missing values do not stop scanning subsequent parameters.
-    if !assigned && value.starts_with(['-', '/']) {
-        return None;
+    let start = input.len() - value.len();
+    if !assigned {
+        let next_flag = if scheme {
+            value.starts_with("--")
+        } else {
+            value.starts_with(['-', '/'])
+        };
+        if next_flag {
+            return None;
+        }
+        // A preceding valueless flag must not absorb a marker produced for the
+        // next argument on an earlier pass. Only standalone markers are exempt.
+        if value.starts_with('[')
+            && matches!(
+                &value[..value_end(value, quote_at(&input[..start]))],
+                "[REDACTED]" | "[OMITTED]"
+            )
+        {
+            return None;
+        }
     }
-    Some(input.len() - value.len())
+    Some(start)
 }
 
 fn parameter_value_end(input: &str, start: usize, key: &str) -> usize {
-    let mut end = start + value_end(&input[start..]);
+    let outer_quote = quote_at(&input[..start]);
+    let mut end = start + value_end(&input[start..], outer_quote);
     if canonical_key(key).ends_with("authorization")
         && (input[start..end].eq_ignore_ascii_case("bearer")
             || input[start..end].eq_ignore_ascii_case("basic"))
     {
-        let credential = input[end..].trim_start();
-        if !credential.starts_with(['-', '/']) {
-            end = input.len() - credential.len() + value_end(credential);
+        // After an explicit Authorization scheme, '-' and '/' begin credentials,
+        // not CLI flags. Do not cross a closing header quote to find a credential.
+        if input[end..].starts_with(char::is_whitespace) {
+            let credential = input[end..].trim_start();
+            let length = value_end(credential, outer_quote);
+            if length > 0 {
+                end = input.len() - credential.len() + length;
+            }
         }
     }
     end
@@ -126,7 +158,28 @@ pub(crate) fn secret_span_containing(input: &str, offset: usize) -> Option<std::
 // Bounded argument lexer, not a shell evaluator. Quotes and backslash/backtick
 // escapes are honored in both assigned and space-delimited values. Unterminated
 // quoted values consume the remainder, never exposing a credential suffix.
-fn value_end(value: &str) -> usize {
+fn quote_at(prefix: &str) -> Option<char> {
+    let mut quote = None;
+    let mut escaped = false;
+    for (offset, ch) in prefix.char_indices() {
+        if escaped {
+            escaped = false;
+        } else if matches!(ch, '\\' | '`') {
+            escaped = true;
+        } else if quote == Some(ch) {
+            quote = None;
+        } else if quote.is_none()
+            && matches!(ch, '"' | '\'')
+            // Apostrophes inside prose words are not enclosing header quotes.
+            && !(ch == '\'' && prefix[..offset].ends_with(char::is_alphanumeric))
+        {
+            quote = Some(ch);
+        }
+    }
+    quote
+}
+
+fn value_end(value: &str, outer_quote: Option<char>) -> usize {
     let mut quote = None;
     let mut escaped = false;
     let mut brackets = 0usize;
@@ -143,6 +196,8 @@ fn value_end(value: &str) -> usize {
             if ch == active {
                 quote = None;
             }
+        } else if outer_quote == Some(ch) {
+            return offset;
         } else if matches!(ch, '"' | '\'') {
             quote = Some(ch);
         } else if matches!(ch, '[' | '{') {

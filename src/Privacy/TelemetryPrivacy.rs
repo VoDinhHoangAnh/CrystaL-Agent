@@ -55,13 +55,7 @@ impl PrivacyPolicy {
             }
             let tail = &text[start..];
             if ch == '<' {
-                if tail.contains("</")
-                    || tail.contains("/>")
-                    || tail.starts_with("<!")
-                    || tail.starts_with("<?")
-                    || tail.contains('=')
-                    || tail.find('>').is_some_and(|end| end + 1 < tail.len())
-                {
+                if has_xml_evidence(tail) {
                     let length = xml_span_len(tail)?;
                     result.push_str(&redact(&text[copied..start]).0);
                     result.push_str(&self.xml(&tail[..length], depth + 1)?);
@@ -335,6 +329,51 @@ impl PrivacyPolicy {
         output.append(run);
         Ok(())
     }
+}
+
+// Arbitrary text needs local markup evidence. Operators and placeholders must
+// not become XML just because an assignment or another document occurs later.
+// Explicit XML carriers bypass this heuristic and always use strict parsing.
+fn has_xml_evidence(text: &str) -> bool {
+    let body = &text[1..];
+    if body.starts_with(['!', '?']) {
+        return true;
+    }
+    if !body.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') {
+        return false;
+    }
+    let name_end = body
+        .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':')))
+        .unwrap_or(body.len());
+    let name = &body[..name_end];
+    let rest = &body[name_end..];
+    if !rest.is_empty() && !rest.starts_with(|c: char| c.is_whitespace() || matches!(c, '/' | '>'))
+    {
+        return false;
+    }
+    let opening = rest.split(['<', '>']).next().unwrap_or(rest);
+    let attribute = opening.trim_start();
+    let attribute_end = attribute
+        .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':')))
+        .unwrap_or(attribute.len());
+    let has_attribute = opening.starts_with(char::is_whitespace)
+        && attribute.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        && attribute[attribute_end..].trim_start().starts_with('=');
+    let closing = format!("</{name}");
+    let has_closing = rest.match_indices(&closing).any(|(offset, _)| {
+        rest[offset + closing.len()..].starts_with(|c: char| c.is_whitespace() || c == '>')
+    });
+    has_attribute
+        || opening.trim_end().ends_with('/')
+        || has_closing
+        // Known telemetry/secret elements retain fail-closed behavior when
+        // truncated, including the existing <Message>password=... regression.
+        || matches!(
+            canonical_key(name).as_str(),
+            "event" | "system" | "eventdata" | "userdata" | "data" | "message"
+        )
+        || is_secret_key(name)
+        || is_command_line_key(name)
 }
 
 // Locate a complete embedded XML root without interpreting arbitrary trailing
