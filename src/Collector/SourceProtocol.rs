@@ -189,6 +189,15 @@ pub fn query(
     count: usize,
     stop: &AtomicBool,
 ) -> Result<Vec<String>, SourceError> {
+    let command = xml_query_command(channel, filter, newest, count);
+    let output = super::WindowsEventCollector::run_command_interruptible(command, stop)
+        .map_err(|_| SourceError::Query)?;
+    if !output.status.success() {
+        return Err(classify_error(output.status.code().unwrap_or(1) as u32));
+    }
+    decode_xml_output(&output.stdout)
+}
+fn xml_query_command(channel: &str, filter: &str, newest: bool, count: usize) -> Command {
     let mut command = Command::new("wevtutil.exe");
     command.args([
         "qe",
@@ -197,13 +206,24 @@ pub fn query(
         if newest { "/rd:true" } else { "/rd:false" },
         &format!("/c:{count}"),
         "/f:xml",
+        "/uni:true",
     ]);
-    let output = super::WindowsEventCollector::run_command_interruptible(command, stop)
-        .map_err(|_| SourceError::Query)?;
-    if !output.status.success() {
-        return Err(classify_error(output.status.code().unwrap_or(1) as u32));
+    command
+}
+pub(crate) fn decode_xml_output(bytes: &[u8]) -> Result<Vec<String>, SourceError> {
+    // /uni:true defines UTF-16LE output. Validate the entire stream before XML
+    // splitting so a corrupt suffix cannot deliver a partially decoded batch.
+    if !bytes.len().is_multiple_of(2) {
+        return Err(SourceError::Query);
     }
-    let text = String::from_utf8(output.stdout).map_err(|_| SourceError::Query)?;
+    let bytes = bytes.strip_prefix(&[0xff, 0xfe]).unwrap_or(bytes);
+    let units: Vec<u16> = bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|b| u16::from_le_bytes(*b))
+        .collect();
+    let text = String::from_utf16(&units).map_err(|_| SourceError::Query)?;
     super::WindowsEventCollector::split_events(&text).map_err(|_| SourceError::PrivacyValidation)
 }
 pub fn metadata_identity(xml: &str) -> Result<String, SourceError> {
@@ -316,6 +336,93 @@ pub fn verify_anchor(
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn utf16le(text: &str, bom: bool) -> Vec<u8> {
+        let mut bytes = if bom { vec![0xff, 0xfe] } else { vec![] };
+        bytes.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
+        bytes
+    }
+    #[test]
+    fn live_utf16_query_arguments() {
+        // Validation samples, normal batches and exact checkpoint anchor reads.
+        for (filter, newest, count) in [
+            ("*", true, 1),
+            ("*[System[EventRecordID > 7]]", false, 500),
+            ("*[System[EventRecordID=7]]", false, 1),
+        ] {
+            let command = xml_query_command("synthetic-channel", filter, newest, count);
+            let args: Vec<_> = command.get_args().map(|a| a.to_str().unwrap()).collect();
+            assert_eq!(command.get_program(), "wevtutil.exe");
+            assert!(args.contains(&"/uni:true"));
+            assert!(args.contains(&"/f:xml"));
+            assert!(args.contains(&format!("/q:{filter}").as_str()));
+            assert!(args.contains(&format!("/c:{count}").as_str()));
+            assert!(args.contains(&if newest { "/rd:true" } else { "/rd:false" }));
+        }
+    }
+    #[test]
+    fn live_utf16_xml_unicode_and_bom() {
+        for text in [
+            "ASCII XML",
+            "Microsoft® Windows® Operating System",
+            "Tiếng Việt — 日本語 Ελληνικά",
+            "Supplementary 🦀 𠀀",
+        ] {
+            let fixture = xml(1).replace(
+                "</Event>",
+                &format!("<EventData><Data Name=\"Description\">{text}</Data></EventData></Event>"),
+            );
+            for bom in [false, true] {
+                let events = decode_xml_output(&utf16le(&fixture, bom)).unwrap();
+                assert_eq!(events, vec![fixture.clone()]);
+                assert!(events[0].contains(text));
+            }
+        }
+    }
+    #[test]
+    fn live_utf16_empty_and_invalid() {
+        for bytes in [vec![], vec![0xff, 0xfe]] {
+            assert!(decode_xml_output(&bytes).unwrap().is_empty());
+        }
+        for bytes in [
+            vec![0x3c],
+            vec![0xff, 0xfe, 0x00],
+            vec![0x00, 0xd8],
+            vec![0x00, 0xdc],
+            vec![0x00, 0xd8, 0x41, 0x00],
+        ] {
+            assert_eq!(decode_xml_output(&bytes), Err(SourceError::Query));
+        }
+        // Even-length UTF-8 may be valid UTF-16 code units, but must fail XML
+        // validation rather than being reinterpreted using a fallback encoding.
+        assert_eq!(
+            decode_xml_output(b"<Event/>"),
+            Err(SourceError::PrivacyValidation)
+        );
+    }
+    #[test]
+    fn live_utf16_multiple_events_preserve_identity() {
+        let expected = vec![xml(7), xml(8)];
+        let fixture = format!("<Events>{}</Events>", expected.concat());
+        let events = decode_xml_output(&utf16le(&fixture, true)).unwrap();
+        assert_eq!(events, expected);
+        for (actual, original) in events.iter().zip(&expected) {
+            let make = |xml: String| {
+                envelope(
+                    xml,
+                    "Microsoft-Windows-Sysmon/Operational",
+                    &[1],
+                    "generation",
+                    "host",
+                )
+                .unwrap()
+            };
+            let a = make(actual.clone());
+            let b = make(original.clone());
+            assert_eq!(a.event_id, b.event_id);
+            assert_eq!(a.source_event_key, b.source_event_key);
+            assert_eq!(a.event_time, b.event_time);
+        }
+    }
     #[test]
     fn targeted_r3_metadata_errors() {
         let make = |xml| {

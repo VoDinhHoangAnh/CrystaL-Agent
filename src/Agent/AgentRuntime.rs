@@ -720,6 +720,70 @@ mod privacy_tests {
     }
 
     #[test]
+    #[cfg(windows)]
+    fn live_utf16_failed_decode_holds_checkpoint() {
+        let cfg = test_config();
+        let mut store = JsonStore::open(&cfg.json_path).unwrap();
+        store.save_checkpoint("Security", 7).unwrap();
+        let mut graph = ProcessGraph::default();
+        let mut archive = FileLogArchive::new(cfg.log_dir.clone(), vec![], 0);
+        let mut failures = ChannelFailures::default();
+        let valid = "<Event><System><Provider Name=\"Microsoft-Windows-Security-Auditing\"/><EventID>4688</EventID><EventRecordID>8</EventRecordID><TimeCreated SystemTime=\"2026-11-29T00:00:00Z\"/><Channel>Security</Channel><Computer>synthetic</Computer></System></Event>";
+        for suffix in [vec![0], vec![0x00, 0xd8], vec![0x00, 0xdc]] {
+            let mut bytes: Vec<u8> = valid.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            bytes.extend(suffix);
+            let records = crate::Collector::source::decode_xml_output(&bytes)
+                .and_then(|events| {
+                    events
+                        .into_iter()
+                        .map(|xml| {
+                            crate::Collector::source::envelope(
+                                xml,
+                                "Security",
+                                &[4688],
+                                "g",
+                                "host",
+                            )
+                        })
+                        .collect()
+                })
+                .map_err(crate::Collector::CollectionFailure::Source);
+            assert!(matches!(
+                records,
+                Err(crate::Collector::CollectionFailure::Source(
+                    crate::Collector::source::SourceError::Query
+                ))
+            ));
+            failures.entries.remove("Security");
+            process_event_batches(
+                &mut store,
+                &mut graph,
+                &mut archive,
+                vec![crate::Collector::ChannelBatch {
+                    channel: "Security".into(),
+                    records,
+                }],
+                &cfg,
+                &mut failures,
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+            assert_eq!(store.checkpoint("Security"), 7);
+            assert_eq!(store.stats().raw_count, 0);
+            assert_eq!(store.stats().analyzed_count, 0);
+            assert_eq!(store.health("Security").reason, "query_failed");
+        }
+        assert!(!cfg.log_dir.join("Sysmon.log").exists());
+        drop(store);
+        assert_eq!(
+            JsonStore::open(&cfg.json_path)
+                .unwrap()
+                .checkpoint("Security"),
+            7
+        );
+    }
+
+    #[test]
     fn r3_eventlog_hold_reprobes_but_snapshot_hold_does_not_skip() {
         let mut failures = ChannelFailures::default();
         let old = Instant::now() - Duration::from_secs(331);
