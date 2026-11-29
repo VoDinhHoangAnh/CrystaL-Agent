@@ -5,7 +5,8 @@ use std::collections::{BTreeMap, HashMap};
 
 #[derive(Default, Clone)]
 pub struct SnapshotState {
-    initialized: bool,
+    process_initialized: bool,
+    network_initialized: bool,
     processes: HashMap<i64, ProcessFacts>,
     network: BTreeMap<String, NetworkFacts>,
 }
@@ -71,11 +72,19 @@ fn port(v: &Value, key: &str) -> Result<u16, String> {
 fn ip(v: &Value, key: &str) -> Result<String, String> {
     v.get(key)
         .and_then(Value::as_str)
-        .and_then(|s| s.parse::<std::net::IpAddr>().ok())
-        .map(|ip| ip.to_string())
+        .and_then(crate::Normalize::parse_address)
         .ok_or_else(|| "invalid snapshot address".into())
 }
 impl SnapshotState {
+    pub(crate) fn commit_source(&mut self, next: &Self, source: &str) {
+        if source == "snapshot.process" {
+            self.processes = next.processes.clone();
+            self.process_initialized = next.process_initialized;
+        } else if source == "snapshot.network" {
+            self.network = next.network.clone();
+            self.network_initialized = next.network_initialized;
+        }
+    }
     pub fn prepare(
         &self,
         value: &Value,
@@ -97,7 +106,6 @@ impl SnapshotState {
                 .and_then(|p| p.started_at)
                 .filter(|s| after.get(&pid).and_then(|p| p.started_at) == Some(*s));
             let local = ip(v, "LocalAddress")?;
-            let remote = ip(v, "RemoteAddress")?;
             let state = v
                 .get("State")
                 .and_then(Value::as_str)
@@ -110,7 +118,11 @@ impl SnapshotState {
                 pid,
                 local_ip: Some(local),
                 local_port: port(v, "LocalPort")?,
-                remote_ip: (!listening).then_some(remote),
+                remote_ip: if listening {
+                    None
+                } else {
+                    Some(ip(v, "RemoteAddress")?)
+                },
                 remote_port: if listening { 0 } else { port(v, "RemotePort")? },
                 state: Some(state),
                 process_started_at: started,
@@ -125,13 +137,18 @@ impl SnapshotState {
                 n.remote_port,
             ))
             .map_err(|_| "snapshot identity failure")?;
-            if network.insert(key, n).is_some() {
-                return Err("ambiguous TCP snapshot".into());
+            if let Some(old) = network.get(&key) {
+                let old: &NetworkFacts = old;
+                if old.state != n.state {
+                    return Err("ambiguous TCP snapshot".into());
+                }
+            } else {
+                network.insert(key, n);
             }
         }
         let mut records = Vec::new();
         for (pid, p) in &current {
-            if !self.initialized
+            if !self.process_initialized
                 || self
                     .processes
                     .get(pid)
@@ -139,7 +156,7 @@ impl SnapshotState {
             {
                 let mut p = p.clone();
                 p.action = Some(
-                    if self.initialized {
+                    if self.process_initialized {
                         "observed_start"
                     } else {
                         "baseline"
@@ -169,7 +186,7 @@ impl SnapshotState {
                         "closed"
                     } else if old.is_some() {
                         "state_changed"
-                    } else if self.initialized {
+                    } else if self.network_initialized {
                         "observed"
                     } else {
                         "baseline"
@@ -188,7 +205,8 @@ impl SnapshotState {
             }
         }
         let mut next = Self {
-            initialized: true,
+            process_initialized: true,
+            network_initialized: true,
             processes: current,
             network,
         };
@@ -218,6 +236,44 @@ fn record(agent: &str, kind: &str, payload: Value, now: DateTime<Utc>) -> RawEnv
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn targeted_r4_scoped_and_equivalent_tcp_rows() {
+        for state in ["Bound", "Listen", "TimeWait"] {
+            let mut v = value("2026-11-29T00:00:00Z", state);
+            v["tcp"][0]["LocalAddress"] = json!("fe80::1%12");
+            if state != "TimeWait" {
+                v["tcp"][0]["RemoteAddress"] = Value::Null;
+            }
+            let row = v["tcp"][0].clone();
+            v["tcp"].as_array_mut().unwrap().push(row);
+            let batch = SnapshotState::default()
+                .prepare(&v, "h", Utc::now(), false)
+                .unwrap();
+            assert_eq!(batch.next.network.len(), 1);
+            assert_eq!(
+                batch
+                    .next
+                    .network
+                    .values()
+                    .next()
+                    .unwrap()
+                    .local_ip
+                    .as_deref(),
+                Some("fe80::1%12")
+            );
+            assert!(
+                batch
+                    .next
+                    .prepare(&v, "h", Utc::now(), false)
+                    .unwrap()
+                    .records
+                    .is_empty()
+            );
+            v["tcp"][1]["State"] = json!("Established");
+            assert!(batch.next.prepare(&v, "h", Utc::now(), false).is_err());
+            assert_eq!(batch.next.network.len(), 1);
+        }
+    }
     fn value(start: &str, state: &str) -> Value {
         let p = json!({"ProcessId":42,"ParentProcessId":1,"CreationTime":start,"CommandLine":"password=SYNTHETIC"});
         json!({"processes":[p.clone()],"processes_after":[p],"tcp":[{"OwningProcess":42,"LocalAddress":"::1","LocalPort":123,"RemoteAddress":"::1","RemotePort":456,"State":state}]})

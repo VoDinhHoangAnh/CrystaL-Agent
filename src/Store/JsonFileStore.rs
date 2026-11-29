@@ -632,6 +632,71 @@ impl Repository for JsonStore {
     }
 }
 
+fn canonical_guid(value: &str) -> Option<Uuid> {
+    Uuid::parse_str(value.trim().trim_matches(['{', '}']))
+        .ok()
+        .filter(|id| !id.is_nil())
+}
+fn merge_process_node(nodes: &mut HashMap<String, ProcessNode>, row: &PersistInput) {
+    let Some(incoming) = &row.normalized.process else {
+        return;
+    };
+    let node = nodes
+        .entry(row.process_instance_id.clone())
+        .or_insert_with(|| {
+            let mut process = incoming.clone();
+            process.ended_at = None;
+            ProcessNode {
+                process_instance_id: row.process_instance_id.clone(),
+                parent_process_instance_id: row.parent_process_instance_id.clone(),
+                process,
+            }
+        });
+    let current = &mut node.process;
+    if current.pid != incoming.pid {
+        return;
+    }
+    let old_guid = current.process_guid.as_deref().and_then(canonical_guid);
+    let new_guid = incoming.process_guid.as_deref().and_then(canonical_guid);
+    if old_guid.is_some() && new_guid != old_guid {
+        return;
+    }
+    if current
+        .started_at
+        .zip(incoming.started_at)
+        .is_some_and(|(a, b)| a != b)
+    {
+        return;
+    }
+    if incoming.action.as_deref() == Some("terminate") {
+        if let Some(end) = incoming.ended_at
+            && current.started_at.is_none_or(|start| end >= start)
+        {
+            current.ended_at = Some(current.ended_at.map_or(end, |old| old.min(end)));
+        }
+        return;
+    }
+    macro_rules! fill { ($($field:ident),*) => { $(if current.$field.is_none() { current.$field = incoming.$field.clone(); })* }; }
+    fill!(
+        process_guid,
+        parent_process_guid,
+        image_path,
+        image_name,
+        command_line,
+        user,
+        started_at,
+        action,
+        sha256,
+        parent_image
+    );
+    if current.ppid == 0 {
+        current.ppid = incoming.ppid;
+    }
+    if node.parent_process_instance_id.is_empty() {
+        node.parent_process_instance_id = row.parent_process_instance_id.clone();
+    }
+}
+
 impl RepositoryReader for JsonStore {
     fn stats(&self) -> StoreStats {
         self.stats_inner()
@@ -647,6 +712,7 @@ impl RepositoryReader for JsonStore {
             ..Default::default()
         };
         let pid = selector.parse::<i64>().ok();
+        let selector_guid = canonical_guid(selector);
         let mut parent_map = HashMap::new();
         let mut included = HashMap::<String, bool>::new();
         let mut nodes = HashMap::<String, ProcessNode>::new();
@@ -660,22 +726,15 @@ impl RepositoryReader for JsonStore {
                 );
             }
             if let Some(p) = &row.normalized.process {
-                let matches = p
-                    .process_guid
-                    .as_deref()
-                    .is_some_and(|g| g.eq_ignore_ascii_case(selector))
-                    || pid.is_some_and(|v| v == p.pid);
+                let matches =
+                    p.process_guid.as_deref().is_some_and(|g| {
+                        selector_guid.is_some_and(|id| canonical_guid(g) == Some(id))
+                    }) || selector_guid
+                        .is_some_and(|g| canonical_guid(&row.process_instance_id) == Some(g))
+                        || pid.is_some_and(|v| v == p.pid);
                 if matches {
                     included.insert(row.process_instance_id.clone(), true);
                     seeds.push(row.process_instance_id.clone());
-                    nodes.insert(
-                        row.process_instance_id.clone(),
-                        ProcessNode {
-                            process_instance_id: row.process_instance_id.clone(),
-                            parent_process_instance_id: row.parent_process_instance_id.clone(),
-                            process: p.clone(),
-                        },
-                    );
                 }
             }
         }
@@ -722,16 +781,6 @@ impl RepositoryReader for JsonStore {
                 severity: row.assessment.severity.clone(),
             };
             trace.events.push(ev.clone());
-            if let Some(p) = &n.process {
-                nodes.insert(
-                    row.process_instance_id.clone(),
-                    ProcessNode {
-                        process_instance_id: row.process_instance_id.clone(),
-                        parent_process_instance_id: row.parent_process_instance_id.clone(),
-                        process: p.clone(),
-                    },
-                );
-            }
             if let Some(nw) = &n.network
                 && nw.protocol.eq_ignore_ascii_case("tcp")
             {
@@ -756,6 +805,26 @@ impl RepositoryReader for JsonStore {
                 });
                 trace.tcp_flows[idx].events.push(ev);
             }
+        }
+        let mut evidence: Vec<_> = self
+            .doc
+            .analyzed_events
+            .iter()
+            .map(|r| &r.data)
+            .filter(|r| included.contains_key(&r.process_instance_id))
+            .collect();
+        evidence.sort_by_key(|r| {
+            (
+                r.normalized
+                    .process
+                    .as_ref()
+                    .and_then(|p| p.action.as_deref())
+                    != Some("create"),
+                r.normalized.event_time,
+            )
+        });
+        for row in evidence {
+            merge_process_node(&mut nodes, row);
         }
         trace.process_tree = nodes.into_values().collect();
         trace.process_tree.sort_by_key(|n| n.process.started_at);
@@ -1049,6 +1118,71 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("crystal-r1-{}", Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
         dir.join("pbra.json")
+    }
+
+    #[test]
+    fn targeted_r4_trace_merges_creation_and_guid_selectors() {
+        use crate::Model::{NetworkFacts, Normalized, ProcessFacts};
+        let path = test_path();
+        let mut store = JsonStore::open(&path).unwrap();
+        let guid = "ABCDEFAB-1111-2222-3333-444444444444";
+        let instance = Uuid::new_v4().to_string();
+        let start = Utc::now();
+        for (offset, action) in [(0, "create"), (1, "network"), (2, "terminate")] {
+            let time = start + chrono::Duration::seconds(offset);
+            let p = ProcessFacts {
+                pid: 42,
+                process_guid: Some(format!("{{{guid}}}")),
+                action: Some(action.into()),
+                started_at: (offset == 0).then_some(start),
+                ended_at: (offset == 2).then_some(time),
+                image_path: (offset == 0).then(|| "synthetic.exe".into()),
+                ..Default::default()
+            };
+            store.doc.analyzed_events.push(AnalyzedRecord {
+                data: PersistInput {
+                    process_instance_id: instance.clone(),
+                    normalized: Normalized {
+                        event_id: offset.to_string(),
+                        event_time: time,
+                        process: Some(p),
+                        network: (offset == 1).then(|| NetworkFacts {
+                            protocol: "tcp".into(),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            });
+        }
+        store.save().unwrap();
+        let before = fs::read(&path).unwrap();
+        for selector in [guid.to_lowercase(), format!("{{{guid}}}"), instance] {
+            let trace = store.trace_process(&selector).unwrap();
+            assert_eq!(trace.process_tree.len(), 1);
+            assert_eq!(trace.process_tree[0].process.started_at, Some(start));
+            assert_eq!(
+                trace.process_tree[0].process.image_path.as_deref(),
+                Some("synthetic.exe")
+            );
+            assert_eq!(
+                trace.process_tree[0].process.ended_at,
+                Some(start + chrono::Duration::seconds(2))
+            );
+            assert_eq!(trace.tcp_flows.len(), 1);
+        }
+        assert_eq!(fs::read(&path).unwrap(), before);
+        for record in &mut store.doc.analyzed_events {
+            record
+                .data
+                .normalized
+                .process
+                .as_mut()
+                .unwrap()
+                .process_guid = Some("not-a-guid".into());
+        }
+        assert!(store.trace_process("999").is_err());
     }
 
     #[test]

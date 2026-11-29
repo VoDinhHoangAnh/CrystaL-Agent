@@ -582,11 +582,25 @@ fn parse_sysmon_time(s: &str) -> Option<DateTime<Utc>> {
     })
 }
 fn address(data: &HashMap<String, String>, key: &str) -> Option<String> {
-    get(data, key)
-        .trim_matches(['[', ']'])
-        .parse::<std::net::IpAddr>()
-        .ok()
-        .map(|a| a.to_string())
+    parse_address(get(data, key))
+}
+pub(crate) fn parse_address(value: &str) -> Option<String> {
+    let value = value.trim();
+    let value = if value.starts_with('[') {
+        value.strip_prefix('[')?.strip_suffix(']')?
+    } else {
+        value
+    };
+    if let Some((ip, scope)) = value.split_once('%') {
+        let ip = ip.parse::<std::net::Ipv6Addr>().ok()?;
+        let scope = scope.parse::<u32>().ok()?;
+        Some(format!("{ip}%{scope}"))
+    } else {
+        value
+            .parse::<std::net::IpAddr>()
+            .ok()
+            .map(|ip| ip.to_string())
+    }
 }
 fn port(data: &HashMap<String, String>, key: &str) -> u16 {
     u16::try_from(num(data, key)).unwrap_or(0)

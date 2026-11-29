@@ -15,8 +15,9 @@ struct Slot {
     id: String,
     host: String,
     pid: i64,
-    start: i64,
-    end: Option<i64>,
+    start: chrono::DateTime<chrono::Utc>,
+    end: Option<chrono::DateTime<chrono::Utc>>,
+    successor: Option<chrono::DateTime<chrono::Utc>>,
     confirmed: bool,
 }
 #[derive(Clone, Default)]
@@ -77,17 +78,17 @@ impl ProcessGraph {
             return Resolution::default();
         }
         let host = &n.agent_id;
-        let at = n.event_time.timestamp_millis();
+        let at = n.event_time;
         let known_start =
             start.or_else(|| (action == "create" && !n.snapshot).then_some(n.event_time));
         let confirmed = known_start.is_some();
-        let started = known_start.map_or(at, |s| s.timestamp_millis());
+        let started = known_start.unwrap_or(at);
         let identity = if let Some(guid) = valid_guid(guid) {
             stable(&(host, "guid", guid))
         } else if let Some(start) = known_start {
             stable(&(host, "creation", pid, start.to_rfc3339()))
         } else if action == "terminate" {
-            self.unique_pid(host, pid, at)
+            self.unique_pid(host, pid, at, true)
                 .unwrap_or_else(|| stable(&(host, "unanchored", &n.event_id)))
         } else {
             stable(&(host, "unanchored", &n.event_id))
@@ -108,6 +109,7 @@ impl ProcessGraph {
                 pid,
                 start: started,
                 end: matches!(action, "terminate" | "disappeared").then_some(at),
+                successor: None,
                 confirmed,
             });
         }
@@ -124,15 +126,15 @@ impl ProcessGraph {
                     && slot.pid == pid
                     && slot.confirmed
                     && slot.start < started
-                    && slot.end.is_none_or(|e| e > started)
+                    && slot.successor.is_none_or(|e| e > started)
                 {
-                    slot.end = Some(started);
+                    slot.successor = Some(started);
                 }
                 if slot.id == identity
                     && let Some(next) = next
-                    && slot.end.is_none_or(|e| e > next)
+                    && slot.successor.is_none_or(|e| e > next)
                 {
-                    slot.end = Some(next);
+                    slot.successor = Some(next);
                 }
             }
         }
@@ -141,7 +143,7 @@ impl ProcessGraph {
         } else if let Some(guid) = valid_guid(parent_guid) {
             Some(stable(&(host, "guid", guid)))
         } else if ppid > 0 {
-            self.unique_pid(host, ppid, started)
+            self.unique_pid(host, ppid, started, false)
         } else {
             None
         };
@@ -160,13 +162,21 @@ impl ProcessGraph {
             new_instance: is_new,
         }
     }
-    fn unique_pid(&self, host: &str, pid: i64, at: i64) -> Option<String> {
+    fn unique_pid(
+        &self,
+        host: &str,
+        pid: i64,
+        at: chrono::DateTime<chrono::Utc>,
+        termination: bool,
+    ) -> Option<String> {
         let mut matches = self.slots.iter().filter(|s| {
             s.host == host
                 && s.pid == pid
                 && s.confirmed
                 && s.start <= at
                 && s.end.is_none_or(|e| at <= e)
+                && s.successor
+                    .is_none_or(|e| at < e || (termination && at == e))
         });
         let first = matches.next()?;
         matches.next().is_none().then(|| first.id.clone())
@@ -188,10 +198,10 @@ impl ProcessGraph {
         for input in events {
             // Recompute only identities defined by this contract. Historical ambiguous
             // R2 identities never become authoritative PID evidence after restart.
-            let resolution = self.observe(&input.normalized);
-            if resolution.instance_id != input.process_instance_id {
-                self.slots.retain(|s| s.id != resolution.instance_id);
-                self.parents.remove(&resolution.instance_id);
+            let mut candidate = self.clone();
+            let resolution = candidate.observe(&input.normalized);
+            if resolution.instance_id == input.process_instance_id {
+                *self = candidate;
             }
         }
     }
@@ -213,6 +223,77 @@ fn stable(value: &impl serde::Serialize) -> String {
 #[cfg(test)]
 mod r4_reproduction {
     use super::*;
+    #[test]
+    fn targeted_r4_hydration_reject_is_transactional() {
+        let mut original = ProcessGraph::default();
+        let parent = original.observe(&event(1, 50, "create"));
+        let mut create = event(4, 100, "create");
+        create.process.as_mut().unwrap().ppid = 1;
+        let valid = original.observe(&create);
+        let inputs = [
+            PersistInput {
+                normalized: event(1, 50, "create"),
+                process_instance_id: parent.instance_id,
+                ..Default::default()
+            },
+            PersistInput {
+                normalized: create,
+                process_instance_id: valid.instance_id.clone(),
+                ..Default::default()
+            },
+            PersistInput {
+                normalized: event(4, 150, "terminate"),
+                process_instance_id: "legacy".into(),
+                ..Default::default()
+            },
+        ];
+        let mut restored = ProcessGraph::default();
+        restored.hydrate(&inputs);
+        let result = restored.observe(&event(4, 200, "terminate"));
+        assert_eq!(result.instance_id, valid.instance_id);
+        assert_eq!(result.parent_id, valid.parent_id);
+    }
+    #[test]
+    fn targeted_r4_successor_boundary() {
+        let mut g = ProcessGraph::default();
+        let old = g.observe(&event(4, 100, "create"));
+        let new = g.observe(&event(4, 300, "create"));
+        for (pid, at, parent) in [(5, 299, old.instance_id), (6, 300, new.instance_id)] {
+            let mut child = event(pid, at, "create");
+            child.process.as_mut().unwrap().ppid = 4;
+            assert_eq!(g.observe(&child).parent_id, parent);
+        }
+        let at_boundary = g.observe(&event(4, 300, "terminate"));
+        assert!(
+            !g.slots
+                .iter()
+                .find(|s| s.id == at_boundary.instance_id)
+                .unwrap()
+                .confirmed
+        );
+        let mut same = event(4, 300, "create");
+        same.process.as_mut().unwrap().process_guid =
+            Some("33333333-3333-3333-3333-333333333333".into());
+        g.observe(&same);
+        let mut child = event(7, 301, "create");
+        child.process.as_mut().unwrap().ppid = 4;
+        assert!(g.observe(&child).parent_id.is_empty());
+    }
+    #[test]
+    fn targeted_r4_precise_pid_bounds() {
+        let mut g = ProcessGraph::default();
+        let old = g.observe(&event(4, 100, "create"));
+        let mut create = event(4, 300, "create");
+        create.event_time += chrono::Duration::nanoseconds(500);
+        let new = g.observe(&create);
+        let mut child = event(5, 300, "create");
+        child.process.as_mut().unwrap().ppid = 4;
+        child.event_time += chrono::Duration::nanoseconds(499);
+        assert_eq!(g.observe(&child).parent_id, old.instance_id);
+        child.process.as_mut().unwrap().pid = 6;
+        child.event_time += chrono::Duration::nanoseconds(1);
+        assert_eq!(g.observe(&child).parent_id, new.instance_id);
+    }
     #[test]
     fn distinct_guids_must_not_merge_reused_pid() {
         let mut graph = ProcessGraph::default();

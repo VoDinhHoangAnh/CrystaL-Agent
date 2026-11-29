@@ -80,7 +80,7 @@ impl ChannelFailures {
             last_error: Some("source held; checkpoint not advanced".into()),
             consecutive_failures: store.health(source).consecutive_failures.saturating_add(1),
             checkpoint_position: store.checkpoint(source),
-            retry_at: if source.starts_with("snapshot.") && permanent {
+            retry_at: if source.starts_with("snapshot.") && (permanent || previous >= 2) {
                 None
             } else {
                 Some(
@@ -265,9 +265,7 @@ pub fn run_until(cfg: Config, stop: Arc<AtomicBool>) -> Result<(), String> {
     store.ensure_agent(&agent_id, &host)?;
     let mut graph = store.process_graph();
     #[cfg(windows)]
-    let mut snapshot_state = crate::Collector::snapshot::SnapshotState::default();
-    #[cfg(windows)]
-    let mut pending_snapshot: Option<crate::Collector::snapshot::SnapshotBatch> = None;
+    let mut snapshots = SnapshotProgress::default();
     let mut failures = ChannelFailures::from_store(&store);
     println!(
         "CrystaL Agent starting\nagent_id={agent_id} version={}\ndata_dir={}\njson_state={}\nlog_dir={}\nlog_fallbacks={}\npolicy=observe-only",
@@ -310,73 +308,32 @@ pub fn run_until(cfg: Config, stop: Arc<AtomicBool>) -> Result<(), String> {
             if stop.load(Ordering::Relaxed) {
                 break;
             }
-            let snapshot_interval = if pending_snapshot.is_some() {
-                cfg.snapshot_every.max(Duration::from_secs(30))
-            } else {
-                cfg.snapshot_every
-            };
-            if last_snapshot.elapsed() >= snapshot_interval && failures.eligible("snapshot") {
-                // Only a retained candidate may reopen a snapshot archive hold.
-                // Restart-restored holds without that candidate remain operator-visible.
-                if let Some(batch) = &pending_snapshot {
-                    for raw in &batch.records {
-                        if store.health(&raw.source).reason == "archive_error" {
-                            failures.entries.remove(&raw.source);
+            if last_snapshot.elapsed() >= cfg.snapshot_every {
+                let fresh = if failures.eligible("snapshot") && snapshots.needs_fresh(&failures) {
+                    match crate::Collector::collect_snapshots(
+                        &cfg,
+                        &agent_id,
+                        &stop,
+                        &snapshots.state,
+                    ) {
+                        Ok(batch) => Some(batch),
+                        Err(_) => {
+                            failures.reject(&mut store, "snapshot", "collection_error", false)?;
+                            None
                         }
                     }
-                }
-                match pending_snapshot.take().map(Ok).unwrap_or_else(|| {
-                    crate::Collector::collect_snapshots(&cfg, &agent_id, &stop, &snapshot_state)
-                }) {
-                    Ok(batch) => {
-                        failures.recovered(&mut store, "snapshot")?;
-                        for source in ["snapshot.process", "snapshot.network"] {
-                            let mut health = store.health(source);
-                            health.events_seen = health.events_seen.saturating_add(
-                                batch
-                                    .records
-                                    .iter()
-                                    .filter(|raw| raw.source == source)
-                                    .count() as u64,
-                            );
-                            store.save_health(health)?;
-                        }
-                        process_records(
-                            &mut store,
-                            &mut graph,
-                            &mut log_archive,
-                            batch.records.clone(),
-                            &cfg,
-                            &mut failures,
-                            &stop,
-                        )?;
-                        if batch
-                            .records
-                            .iter()
-                            .all(|raw| store.category_log_written(raw))
-                        {
-                            snapshot_state = batch.next;
-                            for source in ["snapshot.process", "snapshot.network"] {
-                                let mut health = store.health(source);
-                                health.status = "healthy".into();
-                                health.reason = "complete_snapshot".into();
-                                health.last_success = Some(chrono::Utc::now());
-                                health.last_error = None;
-                                health.retry_at = None;
-                                health.consecutive_failures = 0;
-                                store.save_health(health)?;
-                            }
-                        } else {
-                            // Keep the exact candidate, including event IDs. A failed batch
-                            // never becomes the baseline for a later observation.
-                            pending_snapshot = Some(batch);
-                        }
-                    }
-                    Err(_) => {
-                        failures.reject(&mut store, "snapshot", "collection_error", false)?;
-                    }
-                }
-                last_snapshot = std::time::Instant::now();
+                } else {
+                    None
+                };
+                snapshots.tick(
+                    &mut store,
+                    &mut graph,
+                    &mut log_archive,
+                    fresh,
+                    (&cfg, &stop),
+                    &mut failures,
+                )?;
+                last_snapshot = Instant::now();
             }
         }
         if stop.load(Ordering::Relaxed) {
@@ -385,6 +342,105 @@ pub fn run_until(cfg: Config, stop: Arc<AtomicBool>) -> Result<(), String> {
         thread::sleep(Duration::from_secs(2));
     }
     Ok(())
+}
+
+#[cfg(windows)]
+struct PendingSnapshot {
+    records: std::collections::VecDeque<RawEnvelope>,
+    next: crate::Collector::snapshot::SnapshotState,
+}
+#[cfg(windows)]
+#[derive(Default)]
+struct SnapshotProgress {
+    state: crate::Collector::snapshot::SnapshotState,
+    pending: HashMap<String, PendingSnapshot>,
+}
+#[cfg(windows)]
+impl SnapshotProgress {
+    fn needs_fresh(&self, failures: &ChannelFailures) -> bool {
+        ["snapshot.process", "snapshot.network"]
+            .iter()
+            .any(|source| !self.pending.contains_key(*source) && failures.eligible(source))
+    }
+    fn tick(
+        &mut self,
+        store: &mut JsonStore,
+        graph: &mut ProcessGraph,
+        archive: &mut FileLogArchive,
+        fresh: Option<crate::Collector::snapshot::SnapshotBatch>,
+        context: (&Config, &AtomicBool),
+        failures: &mut ChannelFailures,
+    ) -> Result<(), String> {
+        let (cfg, stop) = context;
+        store.writable()?;
+        if let Some(batch) = fresh {
+            failures.recovered(store, "snapshot")?;
+            for source in ["snapshot.process", "snapshot.network"] {
+                if self.pending.contains_key(source) || !failures.eligible(source) {
+                    continue;
+                }
+                let records: std::collections::VecDeque<_> = batch
+                    .records
+                    .iter()
+                    .filter(|raw| raw.source == source)
+                    .cloned()
+                    .collect();
+                let mut health = store.health(source);
+                health.events_seen = health.events_seen.saturating_add(records.len() as u64);
+                store.save_health(health)?;
+                self.pending.insert(
+                    source.into(),
+                    PendingSnapshot {
+                        records,
+                        next: batch.next.clone(),
+                    },
+                );
+            }
+        }
+        for source in ["snapshot.process", "snapshot.network"] {
+            if stop.load(Ordering::Relaxed) || !failures.eligible(source) {
+                continue;
+            }
+            let Some(pending) = self.pending.get_mut(source) else {
+                continue;
+            };
+            while let Some(raw) = pending.records.front() {
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                match ingest(store, graph, archive, raw.clone(), cfg) {
+                    Ok(()) => {
+                        pending.records.pop_front();
+                    }
+                    Err(IngestFailure::PrivacyValidation) => {
+                        failures.reject(store, source, "privacy_validation", true)?;
+                        break;
+                    }
+                    Err(IngestFailure::Archive) => {
+                        failures.reject(store, source, "archive_error", false)?;
+                        break;
+                    }
+                    Err(IngestFailure::Storage) => {
+                        return Err("storage writer failed; agent stopped for recovery".into());
+                    }
+                }
+            }
+            if pending.records.is_empty() && !stop.load(Ordering::Relaxed) {
+                self.state.commit_source(&pending.next, source);
+                self.pending.remove(source);
+                failures.entries.remove(source);
+                let mut health = store.health(source);
+                health.status = "healthy".into();
+                health.reason = "complete_snapshot".into();
+                health.last_success = Some(chrono::Utc::now());
+                health.last_error = None;
+                health.retry_at = None;
+                health.consecutive_failures = 0;
+                store.save_health(health)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 fn ingest(
@@ -746,6 +802,62 @@ mod privacy_tests {
             track_medium: true,
         }
     }
+    #[test]
+    #[cfg(windows)]
+    fn targeted_r4_snapshot_privacy_isolation_and_counting() {
+        let cfg = test_config();
+        let mut store = JsonStore::open(&cfg.json_path).unwrap();
+        let mut progress = SnapshotProgress::default();
+        let mut graph = ProcessGraph::default();
+        let mut archive = FileLogArchive::new(cfg.log_dir.clone(), vec![], 0);
+        let mut failures = ChannelFailures::default();
+        let stop = AtomicBool::new(false);
+        for tick in 0..3 {
+            let fresh = if progress.needs_fresh(&failures) {
+                let p = json!({"ProcessId":42,"CreationTime":"2026-11-29T00:00:00Z","CommandLine":"<Event>"});
+                let v = json!({"processes":[p.clone()], "processes_after":[p], "tcp":[{"OwningProcess":42,"LocalAddress":"::1","LocalPort":100+tick,"RemoteAddress":"::1","RemotePort":80,"State":"Established"}]});
+                {
+                    let mut batch = progress
+                        .state
+                        .prepare(&v, "test", chrono::Utc::now(), true)
+                        .unwrap();
+                    for raw in &mut batch.records {
+                        if raw.source == "snapshot.process" {
+                            raw.xml = Some("<Event>".into());
+                        }
+                    }
+                    Some(batch)
+                }
+            } else {
+                None
+            };
+            progress
+                .tick(
+                    &mut store,
+                    &mut graph,
+                    &mut archive,
+                    fresh,
+                    (&cfg, &stop),
+                    &mut failures,
+                )
+                .unwrap();
+        }
+        assert_eq!(store.health("snapshot.process").events_seen, 1);
+        assert_eq!(store.health("snapshot.process").consecutive_failures, 1);
+        assert!(store.health("snapshot.network").committed_events >= 3);
+        let before = fs::read(&cfg.json_path).unwrap();
+        progress
+            .tick(
+                &mut store,
+                &mut graph,
+                &mut archive,
+                None,
+                (&cfg, &stop),
+                &mut failures,
+            )
+            .unwrap();
+        assert_eq!(before, fs::read(&cfg.json_path).unwrap());
+    }
     fn event(source: &str, id: i64) -> RawEnvelope {
         RawEnvelope {
             event_id: format!("{source}-{id}"),
@@ -755,6 +867,166 @@ mod privacy_tests {
             payload: Some(json!({"process":{"pid":42,"command_line":"tool --version"}})),
             ..Default::default()
         }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn targeted_r4_sysmon_trace_read_only() {
+        let cfg = test_config();
+        let mut store = JsonStore::open(&cfg.json_path).unwrap();
+        let mut graph = ProcessGraph::default();
+        let mut archive = FileLogArchive::new(cfg.log_dir.clone(), vec![], 0);
+        let guid = "ABCDEFAB-1111-2222-3333-444444444444";
+        for (record, code) in [(1, 1), (2, 3), (3, 5)] {
+            let xml = format!(
+                r#"<Event><System><Provider Name="Microsoft-Windows-Sysmon"/><EventID>{code}</EventID><EventRecordID>{record}</EventRecordID><TimeCreated SystemTime="2026-11-29T00:00:0{record}Z"/><Channel>Microsoft-Windows-Sysmon/Operational</Channel><Computer>synthetic</Computer></System><EventData><Data Name="ProcessGuid">{{{guid}}}</Data><Data Name="ProcessId">42</Data><Data Name="Image">synthetic.exe</Data><Data Name="CommandLine">tool --password=SYNTHETIC_TRACE</Data><Data Name="Protocol">tcp</Data><Data Name="Initiated">true</Data><Data Name="SourceIp">fe80::1%12</Data><Data Name="DestinationIp">::1</Data></EventData></Event>"#
+            );
+            let raw = crate::Collector::source::envelope(
+                xml,
+                "Microsoft-Windows-Sysmon/Operational",
+                &[1, 3, 5],
+                "g",
+                "h",
+            )
+            .unwrap();
+            ingest(&mut store, &mut graph, &mut archive, raw, &cfg).unwrap();
+        }
+        let before = fs::read(&cfg.json_path).unwrap();
+        let reader = crate::Store::JsonSnapshot::open(&cfg.json_path).unwrap();
+        let first = reader.trace_process(&guid.to_lowercase()).unwrap();
+        for selector in [
+            format!("{{{guid}}}"),
+            first.process_tree[0].process_instance_id.clone(),
+        ] {
+            let trace = reader.trace_process(&selector).unwrap();
+            assert_eq!(trace.events.len(), 3);
+            assert!(trace.process_tree[0].process.started_at.is_some());
+            assert!(trace.process_tree[0].process.ended_at.is_some());
+            assert_eq!(trace.tcp_flows[0].local_ip.as_deref(), Some("fe80::1%12"));
+            assert!(
+                !serde_json::to_string(&trace)
+                    .unwrap()
+                    .contains("SYNTHETIC_TRACE")
+            );
+        }
+        assert_eq!(before, fs::read(&cfg.json_path).unwrap());
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn targeted_r4_snapshot_archive_retry_and_restart_hold() {
+        let cfg = test_config();
+        let mut store = JsonStore::open(&cfg.json_path).unwrap();
+        let mut progress = SnapshotProgress::default();
+        let mut graph = ProcessGraph::default();
+        let mut failures = ChannelFailures::default();
+        let stop = AtomicBool::new(false);
+        let p = json!({"ProcessId":42,"CreationTime":"2026-11-29T00:00:00Z"});
+        let v = json!({"processes":[p.clone()],"processes_after":[p],"tcp":[]});
+        let fresh = progress
+            .state
+            .prepare(&v, "h", chrono::Utc::now(), false)
+            .unwrap();
+        let mut unavailable = FileLogArchive::new(cfg.log_dir.clone(), vec![], u64::MAX);
+        progress
+            .tick(
+                &mut store,
+                &mut graph,
+                &mut unavailable,
+                Some(fresh),
+                (&cfg, &stop),
+                &mut failures,
+            )
+            .unwrap();
+        let before = fs::read(&cfg.json_path).unwrap();
+        progress
+            .tick(
+                &mut store,
+                &mut graph,
+                &mut unavailable,
+                None,
+                (&cfg, &stop),
+                &mut failures,
+            )
+            .unwrap();
+        assert_eq!(before, fs::read(&cfg.json_path).unwrap());
+        assert!(!ChannelFailures::from_store(&store).eligible("snapshot.process"));
+        failures.entries.get_mut("snapshot.process").unwrap().1 =
+            Instant::now() - Duration::from_secs(1);
+        let mut available = FileLogArchive::new(cfg.log_dir.clone(), vec![], 0);
+        progress
+            .tick(
+                &mut store,
+                &mut graph,
+                &mut available,
+                None,
+                (&cfg, &stop),
+                &mut failures,
+            )
+            .unwrap();
+        assert_eq!(store.health("snapshot.process").events_seen, 1);
+        assert_eq!(store.health("snapshot.process").committed_events, 1);
+        assert!(progress.pending.is_empty());
+        assert!(
+            progress
+                .state
+                .prepare(&v, "h", chrono::Utc::now(), false)
+                .unwrap()
+                .records
+                .is_empty()
+        );
+        let mut changed = v.clone();
+        changed["processes"][0]["ProcessId"] = json!(43);
+        changed["processes_after"][0]["ProcessId"] = json!(43);
+        let mut fresh = Some(
+            progress
+                .state
+                .prepare(&changed, "h", chrono::Utc::now(), false)
+                .unwrap(),
+        );
+        for _ in 0..3 {
+            if let Some(entry) = failures.entries.get_mut("snapshot.process") {
+                entry.1 = Instant::now() - Duration::from_secs(1);
+            }
+            progress
+                .tick(
+                    &mut store,
+                    &mut graph,
+                    &mut unavailable,
+                    fresh.take(),
+                    (&cfg, &stop),
+                    &mut failures,
+                )
+                .unwrap();
+        }
+        assert!(!failures.eligible("snapshot.process"));
+        assert!(store.health("snapshot.process").retry_at.is_none());
+        let before = fs::read(&cfg.json_path).unwrap();
+        progress
+            .tick(
+                &mut store,
+                &mut graph,
+                &mut available,
+                None,
+                (&cfg, &stop),
+                &mut failures,
+            )
+            .unwrap();
+        assert_eq!(before, fs::read(&cfg.json_path).unwrap());
+        fs::create_dir(cfg.json_path.with_extension("json.tmp")).unwrap();
+        assert!(store.save_checkpoint("synthetic-poison", 1).is_err());
+        assert!(
+            progress
+                .tick(
+                    &mut store,
+                    &mut graph,
+                    &mut available,
+                    None,
+                    (&cfg, &stop),
+                    &mut failures
+                )
+                .is_err()
+        );
     }
 
     #[test]
