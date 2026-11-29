@@ -237,7 +237,9 @@ pub fn run_until(cfg: Config, stop: Arc<AtomicBool>) -> Result<(), String> {
         cfg.fallback_log_dirs.clone(),
         cfg.log_min_free_bytes,
     )
-    .with_privacy_policy(cfg.privacy_policy());
+    .with_privacy_policy(cfg.privacy_policy())
+    .with_control_dir(cfg.data_dir.join("archive-control"))
+    .with_configured_limits()?;
     let id_path = cfg.data_dir.join("agent-id");
     let agent_id = if id_path.is_file() {
         fs::read_to_string(&id_path)
@@ -505,6 +507,93 @@ pub fn status(cfg: &Config) -> Result<(), Box<dyn Error>> {
 mod privacy_tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn r5_archive_ack_failure_holds_checkpoint_and_replay_is_single_record() {
+        let cfg = test_config();
+        let mut store = JsonStore::open_with_policy(&cfg.json_path, cfg.privacy_policy()).unwrap();
+        let mut graph = ProcessGraph::default();
+        let mut archive = FileLogArchive::new(cfg.log_dir.clone(), vec![], 0)
+            .with_privacy_policy(cfg.privacy_policy());
+        crate::Store::inject_failure(3);
+        assert_eq!(
+            ingest(
+                &mut store,
+                &mut graph,
+                &mut archive,
+                event("Sysmon", 1),
+                &cfg
+            ),
+            Err(IngestFailure::Archive)
+        );
+        assert_eq!(store.checkpoint("Sysmon"), 0);
+        ingest(
+            &mut store,
+            &mut graph,
+            &mut archive,
+            event("Sysmon", 1),
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(store.checkpoint("Sysmon"), 1);
+        assert_eq!(
+            fs::read_to_string(cfg.log_dir.join("Sysmon.log"))
+                .unwrap()
+                .lines()
+                .count(),
+            1
+        );
+        drop(store);
+        fs::remove_dir_all(cfg.data_dir).unwrap();
+    }
+
+    #[test]
+    fn r5_crash_after_archive_ack_before_state_commit_replays_once() {
+        let cfg = test_config();
+        let mut store = JsonStore::open_with_policy(&cfg.json_path, cfg.privacy_policy()).unwrap();
+        let mut graph = ProcessGraph::default();
+        let mut archive = FileLogArchive::new(cfg.log_dir.clone(), vec![], 0)
+            .with_privacy_policy(cfg.privacy_policy());
+        let mut temp = cfg.json_path.as_os_str().to_os_string();
+        temp.push(".tmp");
+        let temp = std::path::PathBuf::from(temp);
+        fs::create_dir(&temp).unwrap();
+        assert_eq!(
+            ingest(
+                &mut store,
+                &mut graph,
+                &mut archive,
+                event("Sysmon", 1),
+                &cfg
+            ),
+            Err(IngestFailure::Storage)
+        );
+        assert!(store.writable().is_err());
+        drop(store);
+        fs::remove_dir(&temp).unwrap();
+        let mut store = JsonStore::open_with_policy(&cfg.json_path, cfg.privacy_policy()).unwrap();
+        assert_eq!(store.checkpoint("Sysmon"), 0);
+        let mut archive = FileLogArchive::new(cfg.log_dir.clone(), vec![], 0)
+            .with_privacy_policy(cfg.privacy_policy());
+        ingest(
+            &mut store,
+            &mut graph,
+            &mut archive,
+            event("Sysmon", 1),
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(store.checkpoint("Sysmon"), 1);
+        assert_eq!(
+            fs::read_to_string(cfg.log_dir.join("Sysmon.log"))
+                .unwrap()
+                .lines()
+                .count(),
+            1
+        );
+        drop(store);
+        fs::remove_dir_all(cfg.data_dir).unwrap();
+    }
 
     #[test]
     #[cfg(windows)]

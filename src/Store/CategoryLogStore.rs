@@ -1,8 +1,6 @@
-use std::{
-    fs::{self, OpenOptions},
-    io::{Read, Seek, SeekFrom, Write},
-    path::{Path, PathBuf},
-};
+#[cfg(test)]
+use std::fs::{self, OpenOptions};
+use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
@@ -16,6 +14,7 @@ pub struct FileLogArchive {
     fallback_dirs: Vec<PathBuf>,
     minimum_free_bytes: u64,
     privacy: crate::Privacy::PrivacyPolicy,
+    journal: super::ArchiveJournal::ArchiveJournal,
 }
 
 #[derive(Serialize)]
@@ -34,7 +33,27 @@ struct LogRecord<'a> {
 
 impl FileLogArchive {
     pub fn new(primary_dir: PathBuf, fallback_dirs: Vec<PathBuf>, minimum_free_bytes: u64) -> Self {
+        let absolute = std::path::absolute(&primary_dir).unwrap_or_else(|_| primary_dir.clone());
+        let control = if primary_dir.is_file() {
+            fallback_dirs
+                .first()
+                .cloned()
+                .unwrap_or_else(|| absolute.parent().unwrap_or(Path::new(".")).to_path_buf())
+        } else {
+            primary_dir.clone()
+        };
+        let directory = control.join(format!(
+            ".archive-{}",
+            uuid::Uuid::new_v5(
+                &uuid::Uuid::NAMESPACE_OID,
+                absolute.to_string_lossy().as_bytes()
+            )
+        ));
         Self {
+            journal: super::ArchiveJournal::ArchiveJournal {
+                directory,
+                limits: Default::default(),
+            },
             primary_dir,
             fallback_dirs,
             minimum_free_bytes,
@@ -47,6 +66,45 @@ impl FileLogArchive {
         self
     }
 
+    pub fn with_control_dir(mut self, directory: PathBuf) -> Self {
+        self.journal.directory = directory;
+        self
+    }
+    pub fn with_limits(mut self, segment_bytes: u64, segments: u32, records: usize) -> Self {
+        self.journal.limits = super::ArchiveJournal::Limits {
+            segment_bytes,
+            segments,
+            records,
+        };
+        self
+    }
+    pub fn with_configured_limits(mut self) -> Result<Self, String> {
+        fn setting(name: &str, default: u64) -> Result<u64, String> {
+            match std::env::var(name) {
+                Ok(value) => value
+                    .parse()
+                    .map_err(|_| "invalid archive capacity setting".into()),
+                Err(std::env::VarError::NotPresent) => Ok(default),
+                Err(_) => Err("invalid archive capacity setting".into()),
+            }
+        }
+        let bytes = setting("PBRA_ARCHIVE_SEGMENT_BYTES", 64 * 1024 * 1024)?;
+        let segments = setting("PBRA_ARCHIVE_MAX_SEGMENTS", 32)?;
+        let records = setting("PBRA_ARCHIVE_MAX_IDENTITIES", 200_000)?;
+        if bytes == 0
+            || bytes > 1024 * 1024 * 1024
+            || !(1..=128).contains(&segments)
+            || !(1..=200_000).contains(&records)
+        {
+            return Err("archive capacity setting out of bounds".into());
+        }
+        self.journal.limits = super::ArchiveJournal::Limits {
+            segment_bytes: bytes,
+            segments: segments as u32,
+            records: records as usize,
+        };
+        Ok(self)
+    }
     fn destinations(&self) -> Vec<&Path> {
         let mut paths = Vec::with_capacity(1 + self.fallback_dirs.len());
         paths.push(self.primary_dir.as_path());
@@ -82,96 +140,37 @@ impl LogArchive for FileLogArchive {
         };
         let mut line = serde_json::to_vec(&record).map_err(|error| error.to_string())?;
         line.push(b'\n');
-        let file_name = format!("{category}.log");
-        let mut errors = Vec::new();
-        let destinations = self.destinations();
-
-        // Sau khi crash, event chưa checkpoint sẽ nằm ở cuối một trong các file nhóm.
-        for directory in &destinations {
-            let path = directory.join(&file_name);
-            if let Some(existing_key) = last_record_key(&path)?
-                && existing_key == dedupe_key
-            {
-                return sync_existing(&path);
-            }
-        }
-
-        for directory in destinations {
-            if let Err(error) = fs::create_dir_all(directory) {
-                errors.push(format!("{}: {error}", directory.display()));
-                continue;
-            }
-            if available_bytes(directory).is_some_and(|free| {
-                free < self.minimum_free_bytes.saturating_add(line.len() as u64)
-            }) {
-                errors.push(format!(
-                    "{}: free space is below the configured reserve",
-                    directory.display()
-                ));
-                continue;
-            }
-
-            let path = directory.join(&file_name);
-            match append_line(&path, &line, &dedupe_key) {
-                Ok(()) => return Ok(()),
-                Err(error) => errors.push(format!("{}: {error}", path.display())),
-            }
-        }
-
-        Err(format!(
-            "could not append {} log to any configured location: {}",
+        let destinations = self
+            .destinations()
+            .into_iter()
+            .map(|p| std::path::absolute(p).map_err(|_| "invalid archive path"))
+            .collect::<Result<Vec<_>, _>>()?;
+        self.journal.append(
+            &destinations,
             category,
-            errors.join("; ")
-        ))
+            &line,
+            self.minimum_free_bytes,
+            self.privacy,
+        )
     }
 }
 
+#[cfg(test)]
 fn append_line(path: &Path, line: &[u8], key: &str) -> Result<(), String> {
-    let mut lock_path = path.as_os_str().to_os_string();
-    lock_path.push(".lock");
-    let lock = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(PathBuf::from(lock_path))
-        .map_err(|e| e.to_string())?;
-    lock.try_lock()
-        .map_err(|e| format!("archive writer lock unavailable: {e}"))?;
-    // Recheck under ownership: another writer may have appended since the first lookup.
-    if last_record_key(path)?.as_deref() == Some(key) {
-        return sync_existing(path);
+    let value: serde_json::Value = serde_json::from_slice(line).map_err(|_| "invalid record")?;
+    if value.get("dedupe_key").and_then(|v| v.as_str()) != Some(key) {
+        return Err("identity mismatch".into());
     }
-    let mut file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .read(true)
-        .open(path)
-        .map_err(|error| error.to_string())?;
-    if file.metadata().map_err(|error| error.to_string())?.len() > 0 {
-        file.seek(SeekFrom::End(-1))
-            .map_err(|error| error.to_string())?;
-        let mut last_byte = [0];
-        file.read_exact(&mut last_byte)
-            .map_err(|error| error.to_string())?;
-        if last_byte[0] != b'\n' {
-            file.write_all(b"\n").map_err(|error| error.to_string())?;
-        }
+    let directory =
+        std::path::absolute(path.parent().ok_or("missing parent")?).map_err(|_| "invalid path")?;
+    super::ArchiveJournal::ArchiveJournal {
+        directory: directory.join(".test-control"),
+        limits: Default::default(),
     }
-    file.write_all(line).map_err(|error| error.to_string())?;
-    file.sync_all().map_err(|error| error.to_string())
+    .append(&[directory], "Sysmon", line, 0, Default::default())
 }
 
-fn sync_existing(path: &Path) -> Result<(), String> {
-    // A previous append may have reached the page cache before sync failed.
-    OpenOptions::new()
-        .write(true)
-        .open(path)
-        .and_then(|file| file.sync_all())
-        .map_err(|error| error.to_string())
-}
-
-fn dedupe_key(agent_id: &str, source: &str, source_event_key: &str) -> String {
+pub(super) fn dedupe_key(agent_id: &str, source: &str, source_event_key: &str) -> String {
     format!(
         "{}:{}{}:{}{}:{}",
         agent_id.len(),
@@ -181,74 +180,6 @@ fn dedupe_key(agent_id: &str, source: &str, source_event_key: &str) -> String {
         source_event_key.len(),
         source_event_key
     )
-}
-
-fn last_record_key(path: &Path) -> Result<Option<String>, String> {
-    let Some(line) = read_last_line(path)? else {
-        return Ok(None);
-    };
-    let Ok(record) = serde_json::from_slice::<serde_json::Value>(&line) else {
-        return Ok(None);
-    };
-    if let Some(key) = record.get("dedupe_key").and_then(|value| value.as_str()) {
-        return Ok(Some(key.to_owned()));
-    }
-
-    // Đọc được cả các dòng đã tạo bởi bản agent trước khi thêm dedupe_key.
-    let normalized = record.get("normalized");
-    let agent_id = normalized
-        .and_then(|value| value.get("agent_id"))
-        .and_then(|value| value.as_str());
-    let source = normalized
-        .and_then(|value| value.get("source"))
-        .and_then(|value| value.as_str());
-    let source_event_key = normalized
-        .and_then(|value| value.get("source_event_key"))
-        .and_then(|value| value.as_str());
-    Ok(agent_id
-        .zip(source)
-        .zip(source_event_key)
-        .map(|((agent, source), key)| dedupe_key(agent, source, key)))
-}
-
-fn read_last_line(path: &Path) -> Result<Option<Vec<u8>>, String> {
-    let mut file = match fs::File::open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(format!("{}: {error}", path.display())),
-    };
-    let mut remaining = file
-        .seek(SeekFrom::End(0))
-        .map_err(|error| format!("{}: {error}", path.display()))?;
-    if remaining == 0 {
-        return Ok(None);
-    }
-
-    const CHUNK_SIZE: u64 = 8192;
-    let mut reversed = Vec::new();
-    let mut at_end = true;
-    while remaining > 0 {
-        let start = remaining.saturating_sub(CHUNK_SIZE);
-        file.seek(SeekFrom::Start(start))
-            .map_err(|error| format!("{}: {error}", path.display()))?;
-        let mut chunk = vec![0; (remaining - start) as usize];
-        file.read_exact(&mut chunk)
-            .map_err(|error| format!("{}: {error}", path.display()))?;
-        for byte in chunk.into_iter().rev() {
-            if at_end && byte == b'\n' {
-                continue;
-            }
-            at_end = false;
-            if byte == b'\n' {
-                reversed.reverse();
-                return Ok(Some(reversed));
-            }
-            reversed.push(byte);
-        }
-        remaining = start;
-    }
-    reversed.reverse();
-    Ok(Some(reversed))
 }
 
 fn category_for(event: &Normalized) -> &'static str {
@@ -282,7 +213,7 @@ fn category_for(event: &Normalized) -> &'static str {
 }
 
 #[cfg(windows)]
-fn available_bytes(path: &Path) -> Option<u64> {
+pub(super) fn available_bytes(path: &Path) -> Option<u64> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 
@@ -309,6 +240,64 @@ fn available_bytes(_path: &Path) -> Option<u64> {
 mod tests {
     use super::*;
     use crate::Repository::LogArchive;
+
+    #[test]
+    fn r5_category_routing_is_single_and_backward_compatible() {
+        for (source, channel, id, network, expected) in [
+            ("Security", "Security", 4624, false, "Auth"),
+            (
+                "Microsoft-Windows-Sysmon/Operational",
+                "Microsoft-Windows-Sysmon/Operational",
+                3,
+                true,
+                "Sysmon",
+            ),
+            ("Security", "Security", 5156, true, "Network"),
+            ("snapshot.process", "", 0, false, "Sysmon"),
+            ("snapshot.network", "", 0, true, "Network"),
+            ("System", "System", 7045, false, "Sysmon"),
+        ] {
+            let event = Normalized {
+                source: source.into(),
+                windows: Some(crate::Model::WindowsFacts {
+                    channel: channel.into(),
+                    event_code: id,
+                    ..Default::default()
+                }),
+                network: network.then(Default::default),
+                ..Default::default()
+            };
+            assert_eq!(category_for(&event), expected);
+        }
+    }
+
+    #[test]
+    fn r5_interleaved_replay_does_not_duplicate() {
+        let directory =
+            std::env::temp_dir().join(format!("crystal-r5-replay-{}", uuid::Uuid::new_v4()));
+        let mut archive = FileLogArchive::new(directory.clone(), vec![], 0);
+        for id in ["A", "B", "A"] {
+            let input = PersistInput {
+                normalized: Normalized {
+                    agent_id: "synthetic".into(),
+                    source: "System".into(),
+                    source_event_key: id.into(),
+                    event_id: id.into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            archive.append(&input).unwrap();
+        }
+        assert_eq!(
+            fs::read_to_string(directory.join("Sysmon.log"))
+                .unwrap()
+                .lines()
+                .count(),
+            2
+        );
+        fs::remove_dir_all(directory).unwrap();
+    }
 
     #[test]
     fn archive_lock_prevents_interleaved_writes_and_releases() {
