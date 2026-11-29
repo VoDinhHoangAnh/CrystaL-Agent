@@ -89,54 +89,97 @@ pub fn classify_error(code: u32) -> SourceError {
 }
 // Read-only native APIs give locale-independent error codes and file creation evidence.
 pub fn source_generation(channel: &str) -> Result<String, SourceError> {
-    if channel.contains('\0') {
-        return Err(SourceError::InvalidIdentity);
+    inspect_source(channel).generation
+}
+
+pub struct SourceInspection {
+    pub present: Option<bool>,
+    pub enabled: Option<bool>,
+    pub generation: Result<String, SourceError>,
+}
+impl From<Result<String, SourceError>> for SourceInspection {
+    fn from(generation: Result<String, SourceError>) -> Self {
+        let present = match &generation {
+            Ok(_) | Err(SourceError::Disabled) => Some(true),
+            Err(SourceError::Missing) => Some(false),
+            _ => None,
+        };
+        let enabled = match &generation {
+            Ok(_) => Some(true),
+            Err(SourceError::Disabled) => Some(false),
+            _ => None,
+        };
+        Self {
+            present,
+            enabled,
+            generation,
+        }
     }
-    let wide: Vec<u16> = channel.encode_utf16().chain(Some(0)).collect();
-    unsafe {
-        let config = EvtOpenChannelConfig(0, wide.as_ptr(), 0);
-        if config == 0 {
-            return Err(last_error());
+}
+pub fn inspect_source(channel: &str) -> SourceInspection {
+    let mut present = None;
+    let mut enabled = None;
+    let generation = (|| {
+        if channel.contains('\0') {
+            return Err(SourceError::InvalidIdentity);
         }
-        let config = Handle(config);
-        let mut value = EVT_VARIANT::default();
-        let mut used = 0;
-        if EvtGetChannelConfigProperty(
-            config.0,
-            EvtChannelConfigEnabled,
-            0,
-            size_of::<EVT_VARIANT>() as u32,
-            &mut value,
-            &mut used,
-        ) == 0
-        {
-            return Err(last_error());
+        let wide: Vec<u16> = channel.encode_utf16().chain(Some(0)).collect();
+        unsafe {
+            let config = EvtOpenChannelConfig(0, wide.as_ptr(), 0);
+            if config == 0 {
+                let error = last_error();
+                if error == SourceError::Missing {
+                    present = Some(false);
+                }
+                return Err(error);
+            }
+            present = Some(true);
+            let config = Handle(config);
+            let mut value = EVT_VARIANT::default();
+            let mut used = 0;
+            if EvtGetChannelConfigProperty(
+                config.0,
+                EvtChannelConfigEnabled,
+                0,
+                size_of::<EVT_VARIANT>() as u32,
+                &mut value,
+                &mut used,
+            ) == 0
+            {
+                return Err(last_error());
+            }
+            if value.Type != EvtVarTypeBoolean as u32 {
+                return Err(SourceError::Query);
+            }
+            enabled = Some(value.Anonymous.BooleanVal != 0);
+            if enabled == Some(false) {
+                return Err(SourceError::Disabled);
+            }
+            let log = EvtOpenLog(0, wide.as_ptr(), EvtOpenChannelPath);
+            if log == 0 {
+                return Err(last_error());
+            }
+            let log = Handle(log);
+            if EvtGetLogInfo(
+                log.0,
+                EvtLogCreationTime,
+                size_of::<EVT_VARIANT>() as u32,
+                &mut value,
+                &mut used,
+            ) == 0
+            {
+                return Err(last_error());
+            }
+            if value.Type != EvtVarTypeFileTime as u32 || value.Anonymous.FileTimeVal == 0 {
+                return Err(SourceError::Query);
+            }
+            Ok(format!("{:016x}", value.Anonymous.FileTimeVal))
         }
-        if value.Type != EvtVarTypeBoolean as u32 {
-            return Err(SourceError::Query);
-        }
-        if value.Anonymous.BooleanVal == 0 {
-            return Err(SourceError::Disabled);
-        }
-        let log = EvtOpenLog(0, wide.as_ptr(), EvtOpenChannelPath);
-        if log == 0 {
-            return Err(last_error());
-        }
-        let log = Handle(log);
-        if EvtGetLogInfo(
-            log.0,
-            EvtLogCreationTime,
-            size_of::<EVT_VARIANT>() as u32,
-            &mut value,
-            &mut used,
-        ) == 0
-        {
-            return Err(last_error());
-        }
-        if value.Type != EvtVarTypeFileTime as u32 || value.Anonymous.FileTimeVal == 0 {
-            return Err(SourceError::Query);
-        }
-        Ok(format!("{:016x}", value.Anonymous.FileTimeVal))
+    })();
+    SourceInspection {
+        present,
+        enabled,
+        generation,
     }
 }
 pub fn query(
@@ -207,7 +250,10 @@ pub fn envelope(
     agent: &str,
 ) -> Result<RawEnvelope, SourceError> {
     let (code, record, time) =
-        crate::Normalize::event_metadata(&xml).map_err(|_| SourceError::InvalidTime)?;
+        crate::Normalize::event_metadata(&xml).map_err(|error| match error {
+            crate::Normalize::MetadataError::InvalidIdentity => SourceError::InvalidIdentity,
+            crate::Normalize::MetadataError::InvalidTime => SourceError::InvalidTime,
+        })?;
     let (system, _) =
         crate::Normalize::parse_event_xml(&xml).map_err(|_| SourceError::InvalidIdentity)?;
     let id = u32::try_from(code).map_err(|_| SourceError::InvalidIdentity)?;
@@ -270,6 +316,27 @@ pub fn verify_anchor(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn targeted_r3_metadata_errors() {
+        let make = |xml| {
+            envelope(
+                xml,
+                "Microsoft-Windows-Sysmon/Operational",
+                &[1],
+                "g",
+                "host",
+            )
+        };
+        assert_eq!(make(xml(0)).unwrap_err(), SourceError::InvalidIdentity);
+        assert_eq!(
+            make(xml(1).replace("2026-11-29T00:00:00Z", "bad")).unwrap_err(),
+            SourceError::InvalidTime
+        );
+        assert_eq!(
+            make("<Event><System>".into()).unwrap_err(),
+            SourceError::InvalidIdentity
+        );
+    }
     fn xml(record: i64) -> String {
         format!(
             "<Event><System><Provider Name=\"Microsoft-Windows-Sysmon\"/><EventID>1</EventID><EventRecordID>{record}</EventRecordID><TimeCreated SystemTime=\"2026-11-29T00:00:00Z\"/><Channel>Microsoft-Windows-Sysmon/Operational</Channel><Computer>test-host</Computer></System></Event>"

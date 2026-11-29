@@ -253,7 +253,9 @@ impl JsonStore {
                     && current.last_error == health.last_error
                     && current.committed_events == health.committed_events
                     && current.consecutive_failures == health.consecutive_failures
-                    && current.last_success == health.last_success
+                    && (current.last_success == health.last_success
+                        || matches!((current.last_success, health.last_success), (Some(old), Some(new))
+                            if new >= old && new - old < chrono::Duration::seconds(60)))
                     && current.retry_at == health.retry_at
                     && current.checkpoint_position == health.checkpoint_position
             })
@@ -1047,6 +1049,38 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("crystal-r1-{}", Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
         dir.join("pbra.json")
+    }
+
+    #[test]
+    fn targeted_r3_idle_heartbeat_and_transitions() {
+        let path = test_path();
+        let mut store = JsonStore::open(&path).unwrap();
+        let mut health = CollectorHealth {
+            collector_id: "Security".into(),
+            status: "healthy".into(),
+            reason: "query_succeeded".into(),
+            last_success: Some(Utc::now()),
+            ..Default::default()
+        };
+        store.save_health(health.clone()).unwrap();
+        let before = fs::read(&path).unwrap();
+        health.last_success = health
+            .last_success
+            .map(|t| t + chrono::Duration::seconds(2));
+        store.save_health(health.clone()).unwrap();
+        assert_eq!(before, fs::read(&path).unwrap());
+        health.last_success = health
+            .last_success
+            .map(|t| t + chrono::Duration::seconds(60));
+        store.save_health(health.clone()).unwrap();
+        assert_ne!(before, fs::read(&path).unwrap());
+        health.status = "degraded".into();
+        store.save_health(health.clone()).unwrap();
+        assert_eq!(store.health("Security").status, "degraded");
+        health.status = "healthy".into();
+        health.committed_events = 1;
+        store.save_health(health).unwrap();
+        assert_eq!(store.health("Security").committed_events, 1);
     }
 
     #[test]

@@ -7,6 +7,8 @@ pub struct EventSourceStatus {
     pub category: String,
     pub channel: String,
     pub channel_present: bool,
+    pub presence_known: bool,
+    pub enabled: Option<bool>,
     pub sample_found: bool,
     pub access_denied: bool,
     pub accessible: bool,

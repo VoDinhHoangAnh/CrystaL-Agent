@@ -11,16 +11,24 @@ use crate::{
 type EventFields = HashMap<String, String>;
 type ParsedEvent = (EventFields, EventFields);
 
-pub(crate) fn event_metadata(xml: &str) -> Result<(i64, i64, Option<DateTime<Utc>>), String> {
-    let (system, _) = parse_event_xml(xml).map_err(|_| "invalid event XML metadata")?;
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum MetadataError {
+    InvalidIdentity,
+    InvalidTime,
+}
+
+pub(crate) fn event_metadata(
+    xml: &str,
+) -> Result<(i64, i64, Option<DateTime<Utc>>), MetadataError> {
+    let (system, _) = parse_event_xml(xml).map_err(|_| MetadataError::InvalidIdentity)?;
     let record = num(&system, "EventRecordID");
-    if record <= 0 {
-        return Err("invalid event record ID; batch not acknowledged".into());
+    if record <= 0 || num(&system, "EventID") <= 0 {
+        return Err(MetadataError::InvalidIdentity);
     }
     Ok((
         num(&system, "EventID"),
         record,
-        Some(parse_time(get(&system, "SystemTime")).ok_or("invalid source timestamp")?),
+        Some(parse_time(get(&system, "SystemTime")).ok_or(MetadataError::InvalidTime)?),
     ))
 }
 

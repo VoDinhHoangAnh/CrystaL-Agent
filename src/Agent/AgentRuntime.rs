@@ -123,6 +123,7 @@ fn process_records(
     stop: &AtomicBool,
 ) -> Result<(), String> {
     let mut held = HashSet::new();
+    let mut succeeded = HashSet::new();
     for raw in records {
         if stop.load(Ordering::Relaxed) {
             break;
@@ -133,7 +134,9 @@ fn process_records(
             continue;
         }
         match ingest(store, graph, archive, raw, cfg) {
-            Ok(()) => failures.recovered(store, &source)?,
+            Ok(()) => {
+                succeeded.insert(source);
+            }
             Err(IngestFailure::PrivacyValidation) => {
                 failures.reject(store, &source, "privacy_validation", true)?;
                 held.insert(source);
@@ -146,6 +149,11 @@ fn process_records(
             Err(IngestFailure::Storage) => {
                 return Err("storage writer failed; agent stopped for recovery".into());
             }
+        }
+    }
+    if !stop.load(Ordering::Relaxed) {
+        for source in succeeded.difference(&held) {
+            failures.recovered(store, source)?;
         }
     }
     Ok(())
@@ -171,7 +179,7 @@ fn process_event_batches(
                 health.events_seen = health.events_seen.saturating_add(records.len() as u64);
                 store.save_health(health)?;
                 process_records(store, graph, archive, records, cfg, failures, stop)?;
-                if failures.eligible(&batch.channel) {
+                if !stop.load(Ordering::Relaxed) && failures.eligible(&batch.channel) {
                     failures.recovered(store, &batch.channel)?;
                     let mut health = store.health(&batch.channel);
                     health.status = "healthy".into();
@@ -593,6 +601,27 @@ mod privacy_tests {
         );
         drop(store);
         fs::remove_dir_all(cfg.data_dir).unwrap();
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn targeted_r3_stopped_batch_is_not_healthy() {
+        let cfg = test_config();
+        let mut store = JsonStore::open(&cfg.json_path).unwrap();
+        process_event_batches(
+            &mut store,
+            &mut ProcessGraph::default(),
+            &mut FileLogArchive::new(cfg.log_dir.clone(), vec![], 0),
+            vec![crate::Collector::ChannelBatch {
+                channel: "Security".into(),
+                records: Ok(vec![event("Security", 1)]),
+            }],
+            &cfg,
+            &mut ChannelFailures::default(),
+            &AtomicBool::new(true),
+        )
+        .unwrap();
+        assert_ne!(store.health("Security").reason, "query_succeeded");
     }
 
     #[test]

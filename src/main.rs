@@ -32,7 +32,7 @@ fn entry() -> Result<(), Box<dyn Error>> {
                 .chain(Controller::Process::validate_sources(&cfg));
             for status in statuses {
                 println!(
-                    "group={} category={} channel={} present={} sample={} access_denied={} accessible={} state={}",
+                    "group={} category={} channel={} present={} sample={} access_denied={} accessible={} state={} presence_known={} enabled={:?}",
                     status.group,
                     status.category,
                     status.channel,
@@ -40,7 +40,9 @@ fn entry() -> Result<(), Box<dyn Error>> {
                     status.sample_found,
                     status.access_denied,
                     status.accessible,
-                    status.state
+                    status.state,
+                    status.presence_known,
+                    status.enabled
                 );
             }
             Ok(())

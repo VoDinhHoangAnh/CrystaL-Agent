@@ -7,9 +7,9 @@ fn validate_group(group: &EventGroup) -> EventSourceStatus {
     {
         use crate::Collector::source::*;
         let generation = if valid_group(group) {
-            source_generation(&group.channel)
+            inspect_source(&group.channel)
         } else {
-            Err(SourceError::InvalidIdentity)
+            SourceInspection::from(Err(SourceError::InvalidIdentity))
         };
         probe(group, generation, |filter| {
             query(
@@ -35,18 +35,22 @@ fn validate_group(group: &EventGroup) -> EventSourceStatus {
 #[cfg(windows)]
 fn probe(
     group: &EventGroup,
-    generation: Result<String, crate::Collector::source::SourceError>,
+    inspection: impl Into<crate::Collector::source::SourceInspection>,
     mut fetch: impl FnMut(&str) -> Result<Vec<String>, crate::Collector::source::SourceError>,
 ) -> EventSourceStatus {
     use crate::Collector::source::*;
+    let inspection = inspection.into();
     let mut status = EventSourceStatus {
         group: group.name.clone(),
         category: group.category.clone(),
         channel: group.channel.clone(),
+        channel_present: inspection.present == Some(true),
+        presence_known: inspection.present.is_some(),
+        enabled: inspection.enabled,
         ..Default::default()
     };
     let result = (|| -> Result<(), SourceError> {
-        let generation = generation?;
+        let generation = inspection.generation?;
         status.channel_present = true;
         let events = fetch(&query_filter(&group.channel, &group.event_ids, 0)?)?;
         status.accessible = true;
@@ -77,6 +81,32 @@ fn probe(
 #[cfg(all(test, windows))]
 mod r3_tests {
     use super::*;
+    #[test]
+    fn targeted_r3_log_denied_preserves_presence() {
+        let s = probe(
+            &group(),
+            crate::Collector::source::SourceInspection {
+                present: Some(true),
+                enabled: Some(true),
+                generation: Err(SourceError::AccessDenied),
+            },
+            |_| panic!("no query"),
+        );
+        assert!(s.channel_present);
+        assert!(!s.accessible);
+        assert!(s.access_denied);
+        assert!(s.presence_known);
+        for (error, present, enabled) in [
+            (SourceError::Missing, Some(false), None),
+            (SourceError::AccessDenied, None, None),
+            (SourceError::Disabled, Some(true), Some(false)),
+        ] {
+            let s = probe(&group(), Err(error), |_| panic!("no query"));
+            assert_eq!(s.channel_present, present == Some(true));
+            assert_eq!(s.presence_known, present.is_some());
+            assert_eq!(s.enabled, enabled);
+        }
+    }
     use crate::Collector::source::SourceError;
     fn group() -> EventGroup {
         EventGroup {
