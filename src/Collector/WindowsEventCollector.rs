@@ -1,22 +1,15 @@
-use chrono::{DateTime, Utc};
-use serde_json::{Value, json};
+use chrono::Utc;
+use serde_json::Value;
 use std::{
     collections::HashMap,
     io::Read,
     process::{Command, Output, Stdio},
     sync::atomic::{AtomicBool, Ordering},
-    sync::{Mutex, OnceLock},
     thread,
     time::{Duration, Instant},
 };
 
-use crate::{
-    Config::Config,
-    Model::{NetworkFacts, ProcessFacts, RawEnvelope, SCHEMA_VERSION},
-    Store::JsonStore,
-};
-
-static PREVIOUS_PROCESSES: OnceLock<Mutex<HashMap<i64, ProcessFacts>>> = OnceLock::new();
+use crate::{Config::Config, Model::RawEnvelope, Store::JsonStore};
 
 #[derive(Clone, Copy, Debug)]
 pub enum CollectionFailure {
@@ -123,82 +116,29 @@ pub fn collect_snapshots(
     cfg: &Config,
     agent_id: &str,
     stop: &AtomicBool,
-) -> Result<Vec<RawEnvelope>, String> {
-    let process_fields = if cfg.collect_command_line {
-        "ProcessId,ParentProcessId,ExecutablePath,CommandLine"
+    state: &super::snapshot::SnapshotState,
+) -> Result<super::snapshot::SnapshotBatch, String> {
+    let command_field = if cfg.collect_command_line {
+        ",CommandLine"
     } else {
-        "ProcessId,ParentProcessId,ExecutablePath"
+        ""
     };
+    let fields = format!(
+        "ProcessId,ParentProcessId,ExecutablePath{command_field},@{{Name='CreationTime';Expression={{if ($_.CreationDate) {{$_.CreationDate.ToUniversalTime().ToString('o')}} else {{$null}}}}}}"
+    );
     let script = format!(
-        "$p=@(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Select-Object {process_fields}); $n=@(Get-NetTCPConnection -ErrorAction SilentlyContinue | Select-Object OwningProcess,LocalAddress,LocalPort,RemoteAddress,RemotePort,State); @{{processes=$p;tcp=$n}} | ConvertTo-Json -Depth 5 -Compress"
+        "$ErrorActionPreference='Stop'; try {{ $p=@(Get-CimInstance Win32_Process -ErrorAction Stop | Select-Object {fields}); $n=@(Get-NetTCPConnection -ErrorAction Stop | Select-Object OwningProcess,LocalAddress,LocalPort,RemoteAddress,RemotePort,@{{Name='State';Expression={{$_.State.ToString()}}}}); $a=@(Get-CimInstance Win32_Process -ErrorAction Stop | Select-Object ProcessId,ParentProcessId,@{{Name='CreationTime';Expression={{if ($_.CreationDate) {{$_.CreationDate.ToUniversalTime().ToString('o')}} else {{$null}}}}}}); @{{processes=$p;processes_after=$a;tcp=$n}} | ConvertTo-Json -Depth 5 -Compress }} catch {{ exit 1 }}"
     );
     let mut command = Command::new("powershell.exe");
-    command.args([
-        "-NoProfile",
-        "-NonInteractive",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-Command",
-        &script,
-    ]);
+    command.args(["-NoProfile", "-NonInteractive", "-Command", &script]);
     let output = run_command_interruptible(command, stop)?;
     if !output.status.success() {
-        return Err("snapshot command failed; stderr omitted by privacy policy".into());
+        return Err("snapshot command failed".into());
     }
-    let value: Value = serde_json::from_slice(&output.stdout)
-        .map_err(|_| "invalid snapshot JSON; details omitted by privacy policy")?;
-    let now = Utc::now();
-    let processes = parse_processes(value.get("processes"), cfg);
-    let network = parse_network(value.get("tcp"));
-    let mut out = Vec::new();
-    let state = PREVIOUS_PROCESSES.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut previous = state.lock().map_err(|_| "process snapshot lock poisoned")?;
-    if !previous.is_empty() {
-        for (pid, p) in &processes {
-            if !previous.contains_key(pid) {
-                let mut p = p.clone();
-                p.action = Some("create".into());
-                out.push(snapshot_process(agent_id, &p, now));
-            }
-        }
-        for (pid, p) in previous.iter() {
-            if !processes.contains_key(pid) {
-                let mut p = p.clone();
-                p.action = Some("terminate".into());
-                p.ended_at = Some(now);
-                out.push(snapshot_process(agent_id, &p, now));
-            }
-        }
-    }
-    *previous = processes;
-    drop(previous);
-    for n in network {
-        let key = format!(
-            "snapshot|tcp|{}|{}|{}|{}|{}|{}",
-            n.pid,
-            n.local_ip.as_deref().unwrap_or(""),
-            n.local_port,
-            n.remote_ip.as_deref().unwrap_or(""),
-            n.remote_port,
-            n.state.as_deref().unwrap_or("")
-        );
-        out.push(RawEnvelope {
-            event_id: uuid::Uuid::new_v4().to_string(),
-            agent_id: agent_id.into(),
-            source: "snapshot.network".into(),
-            source_event_key: key,
-            event_time: now,
-            observed_at: now,
-            schema_version: SCHEMA_VERSION,
-            kind: "network".into(),
-            snapshot: true,
-            xml: None,
-            payload: Some(json!({"network":n})),
-        });
-    }
-    Ok(out)
+    let value: Value =
+        serde_json::from_slice(&output.stdout).map_err(|_| "invalid snapshot JSON")?;
+    state.prepare(&value, agent_id, Utc::now(), cfg.collect_command_line)
 }
-
 pub(crate) fn run_command_interruptible(
     mut command: Command,
     stop: &AtomicBool,
@@ -269,89 +209,6 @@ pub(crate) fn run_command_interruptible(
     })
 }
 
-fn parse_processes(value: Option<&Value>, cfg: &Config) -> HashMap<i64, ProcessFacts> {
-    as_array(value)
-        .into_iter()
-        .filter_map(|v| {
-            let pid = v.get("ProcessId")?.as_i64()?;
-            let image = v
-                .get("ExecutablePath")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned);
-            let cmd = v
-                .get("CommandLine")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned);
-            Some((
-                pid,
-                ProcessFacts {
-                    pid,
-                    ppid: v
-                        .get("ParentProcessId")
-                        .and_then(Value::as_i64)
-                        .unwrap_or(0),
-                    image_name: image
-                        .as_deref()
-                        .and_then(|s| s.rsplit(['\\', '/']).next())
-                        .map(str::to_owned),
-                    image_path: image,
-                    command_line: if cfg.collect_command_line { cmd } else { None },
-                    ..Default::default()
-                },
-            ))
-        })
-        .collect()
-}
-fn parse_network(value: Option<&Value>) -> Vec<NetworkFacts> {
-    as_array(value)
-        .into_iter()
-        .filter_map(|v| {
-            Some(NetworkFacts {
-                protocol: "tcp".into(),
-                direction: None,
-                local_ip: v.get("LocalAddress")?.as_str().map(str::to_owned),
-                local_port: v.get("LocalPort").and_then(Value::as_u64).unwrap_or(0) as u16,
-                remote_ip: v
-                    .get("RemoteAddress")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
-                remote_port: v.get("RemotePort").and_then(Value::as_u64).unwrap_or(0) as u16,
-                state: v.get("State").and_then(Value::as_str).map(str::to_owned),
-                pid: v.get("OwningProcess").and_then(Value::as_i64).unwrap_or(0),
-                ..Default::default()
-            })
-        })
-        .collect()
-}
-fn as_array(value: Option<&Value>) -> Vec<Value> {
-    match value {
-        Some(Value::Array(a)) => a.clone(),
-        Some(Value::Object(_)) => vec![value.unwrap().clone()],
-        _ => vec![],
-    }
-}
-fn snapshot_process(agent_id: &str, p: &ProcessFacts, now: DateTime<Utc>) -> RawEnvelope {
-    RawEnvelope {
-        event_id: uuid::Uuid::new_v4().to_string(),
-        agent_id: agent_id.into(),
-        source: "snapshot.process".into(),
-        source_event_key: format!(
-            "snapshot|process|{}|{}|{}",
-            p.pid,
-            p.action.as_deref().unwrap_or(""),
-            now.timestamp()
-        ),
-        event_time: now,
-        observed_at: now,
-        schema_version: SCHEMA_VERSION,
-        kind: "process".into(),
-        snapshot: true,
-        xml: None,
-        payload: Some(json!({"process":p})),
-    }
-}
 pub(crate) fn split_events(text: &str) -> Result<Vec<String>, String> {
     use quick_xml::{Reader, events::Event};
     const INVALID: &str = "invalid event XML batch; batch not acknowledged";

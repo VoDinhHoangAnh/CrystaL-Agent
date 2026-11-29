@@ -72,6 +72,10 @@ pub struct NetworkFacts {
     pub pid: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub process_guid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_started_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lifecycle: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]

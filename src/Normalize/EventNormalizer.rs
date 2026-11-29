@@ -260,7 +260,12 @@ fn map_event(
         .map(String::as_str)
         .unwrap_or("")
         .to_ascii_lowercase();
-    if provider.contains("sysmon") || channel.contains("sysmon") {
+    if matches!(provider.as_str(), "microsoft-windows-sysmon" | "sysmon")
+        || matches!(
+            channel.as_str(),
+            "microsoft-windows-sysmon/operational" | "sysmon"
+        )
+    {
         match id {
             1 => {
                 out.event_type = "process".into();
@@ -272,7 +277,8 @@ fn map_event(
                     image_path: opt(data, "Image"),
                     command_line: opt(data, "CommandLine"),
                     user: opt(data, "User"),
-                    started_at: parse_time(get(data, "UtcTime")),
+                    started_at: parse_sysmon_time(get(data, "UtcTime"))
+                        .or_else(|| parse_time(get(system, "SystemTime"))),
                     action: Some("create".into()),
                     sha256: opt(data, "Hashes").and_then(|s| extract_sha(&s)),
                     parent_image: opt(data, "ParentImage"),
@@ -285,13 +291,14 @@ fn map_event(
                     pid: num(data, "ProcessId"),
                     process_guid: opt(data, "ProcessGuid"),
                     image_path: opt(data, "Image"),
-                    ended_at: parse_time(get(data, "UtcTime")),
+                    ended_at: parse_sysmon_time(get(data, "UtcTime"))
+                        .or_else(|| parse_time(get(system, "SystemTime"))),
                     action: Some("terminate".into()),
                     ..Default::default()
                 });
             }
             3 => {
-                let n = NetworkFacts {
+                let mut n = NetworkFacts {
                     protocol: get(data, "Protocol").to_ascii_lowercase(),
                     direction: Some(
                         match get(data, "Initiated") {
@@ -301,14 +308,16 @@ fn map_event(
                         }
                         .into(),
                     ),
-                    local_ip: opt(data, "SourceIp"),
-                    local_port: num(data, "SourcePort") as u16,
-                    remote_ip: opt(data, "DestinationIp"),
-                    remote_port: num(data, "DestinationPort") as u16,
+                    lifecycle: Some("connection_reported".into()),
+                    local_ip: address(data, "SourceIp"),
+                    local_port: port(data, "SourcePort"),
+                    remote_ip: address(data, "DestinationIp"),
+                    remote_port: port(data, "DestinationPort"),
                     pid: num(data, "ProcessId"),
                     process_guid: opt(data, "ProcessGuid"),
                     ..Default::default()
                 };
+                orient_network(&mut n);
                 out.process = Some(ProcessFacts {
                     pid: n.pid,
                     process_guid: n.process_guid.clone(),
@@ -337,7 +346,9 @@ fn map_event(
             }
             _ => {}
         }
-    } else if id == 4688 || id == 4689 {
+    } else if (channel == "security" || provider == "microsoft-windows-security-auditing")
+        && (id == 4688 || id == 4689)
+    {
         let create = id == 4688;
         out.event_type = "process".into();
         out.process = Some(ProcessFacts {
@@ -370,23 +381,34 @@ fn map_event(
             action: Some(if create { "create" } else { "terminate" }.into()),
             ..Default::default()
         });
-    } else if id == 5156 {
+    } else if (channel == "security" || provider == "microsoft-windows-security-auditing")
+        && id == 5156
+    {
         out.event_type = "network".into();
-        let n = NetworkFacts {
+        let mut n = NetworkFacts {
             protocol: match get(data, "Protocol") {
                 "6" => "tcp",
                 "17" => "udp",
                 x => x,
             }
             .into(),
-            direction: Some(get(data, "Direction").into()),
-            local_ip: opt(data, "SourceAddress"),
-            local_port: num(data, "SourcePort") as u16,
-            remote_ip: opt(data, "DestAddress"),
-            remote_port: num(data, "DestPort") as u16,
+            direction: Some(
+                match get(data, "Direction") {
+                    "%%14592" | "Inbound" => "inbound",
+                    "%%14593" | "Outbound" => "outbound",
+                    _ => "unknown",
+                }
+                .into(),
+            ),
+            lifecycle: Some("permitted".into()),
+            local_ip: address(data, "SourceAddress"),
+            local_port: port(data, "SourcePort"),
+            remote_ip: address(data, "DestAddress"),
+            remote_port: port(data, "DestPort"),
             pid: num(data, "ProcessId"),
             ..Default::default()
         };
+        orient_network(&mut n);
         out.network = Some(n);
     }
 }
@@ -446,6 +468,133 @@ mod r3_tests {
                 time.unwrap().to_rfc3339(),
                 "2026-11-29T03:11:12.123456700+00:00"
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod r4_tests {
+    use super::*;
+    #[test]
+    fn sysmon_and_security_endpoints_follow_direction() {
+        for (provider, channel, id, direction_key, inbound, outbound) in [
+            (
+                "Microsoft-Windows-Sysmon",
+                "Microsoft-Windows-Sysmon/Operational",
+                3,
+                "Initiated",
+                "false",
+                "true",
+            ),
+            (
+                "Microsoft-Windows-Security-Auditing",
+                "Security",
+                5156,
+                "Direction",
+                "%%14592",
+                "%%14593",
+            ),
+        ] {
+            for (direction, local) in [(inbound, "::1"), (outbound, "192.0.2.1")] {
+                let system = HashMap::from([
+                    ("Provider".into(), provider.into()),
+                    ("Channel".into(), channel.into()),
+                ]);
+                let mut data = HashMap::new();
+                for key in ["SourceIp", "SourceAddress"] {
+                    data.insert(key.into(), "192.0.2.1".into());
+                }
+                for key in ["DestinationIp", "DestAddress"] {
+                    data.insert(key.into(), "::1".into());
+                }
+                for key in ["DestinationPort", "DestPort"] {
+                    data.insert(key.into(), "443".into());
+                }
+                data.insert("SourcePort".into(), "1234".into());
+                data.insert(direction_key.into(), direction.into());
+                data.insert("Protocol".into(), if id == 3 { "tcp" } else { "6" }.into());
+                let mut n = Normalized::default();
+                map_event(&mut n, &system, &data, id);
+                let network = n.network.unwrap();
+                assert_eq!(network.local_ip.as_deref(), Some(local));
+                assert_eq!(network.protocol, "tcp");
+                assert_eq!(
+                    network.local_port,
+                    if direction == inbound { 443 } else { 1234 }
+                );
+                assert_eq!(
+                    network.lifecycle.as_deref(),
+                    Some(if id == 3 {
+                        "connection_reported"
+                    } else {
+                        "permitted"
+                    })
+                );
+            }
+        }
+    }
+    #[test]
+    fn sysmon_time_and_lifecycle_are_source_evidence() {
+        let system = HashMap::from([
+            ("Provider".into(), "Microsoft-Windows-Sysmon".into()),
+            (
+                "Channel".into(),
+                "Microsoft-Windows-Sysmon/Operational".into(),
+            ),
+        ]);
+        let data = HashMap::from([
+            ("UtcTime".into(), "2026-11-29 03:00:00.123".into()),
+            ("ProcessId".into(), "42".into()),
+        ]);
+        for (id, action) in [(1, "create"), (5, "terminate")] {
+            let mut n = Normalized::default();
+            map_event(&mut n, &system, &data, id);
+            let p = n.process.unwrap();
+            assert_eq!(p.action.as_deref(), Some(action));
+            assert!(p.started_at.or(p.ended_at).is_some());
+        }
+    }
+    #[test]
+    fn unknown_direction_does_not_invent_endpoints() {
+        let mut n = NetworkFacts {
+            local_ip: Some("192.0.2.1".into()),
+            remote_ip: Some("::1".into()),
+            ..Default::default()
+        };
+        orient_network(&mut n);
+        assert!(n.local_ip.is_none() && n.remote_ip.is_none());
+    }
+}
+
+fn parse_sysmon_time(s: &str) -> Option<DateTime<Utc>> {
+    parse_time(s).or_else(|| {
+        chrono::NaiveDateTime::parse_from_str(s.trim(), "%Y-%m-%d %H:%M:%S%.f")
+            .ok()
+            .map(|t| t.and_utc())
+    })
+}
+fn address(data: &HashMap<String, String>, key: &str) -> Option<String> {
+    get(data, key)
+        .trim_matches(['[', ']'])
+        .parse::<std::net::IpAddr>()
+        .ok()
+        .map(|a| a.to_string())
+}
+fn port(data: &HashMap<String, String>, key: &str) -> u16 {
+    u16::try_from(num(data, key)).unwrap_or(0)
+}
+fn orient_network(n: &mut NetworkFacts) {
+    match n.direction.as_deref() {
+        Some("inbound") => {
+            std::mem::swap(&mut n.local_ip, &mut n.remote_ip);
+            std::mem::swap(&mut n.local_port, &mut n.remote_port);
+        }
+        Some("outbound") => {}
+        _ => {
+            n.local_ip = None;
+            n.remote_ip = None;
+            n.local_port = 0;
+            n.remote_port = 0;
         }
     }
 }

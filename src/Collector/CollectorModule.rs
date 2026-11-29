@@ -2,6 +2,9 @@
 #[path = "WindowsEventCollector.rs"]
 mod WindowsEventCollector;
 #[cfg(windows)]
+#[path = "SnapshotState.rs"]
+pub mod snapshot;
+#[cfg(windows)]
 #[path = "SourceProtocol.rs"]
 pub mod source;
 #[cfg(windows)]

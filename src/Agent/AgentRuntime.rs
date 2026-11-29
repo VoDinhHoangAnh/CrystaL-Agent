@@ -253,7 +253,11 @@ pub fn run_until(cfg: Config, stop: Arc<AtomicBool>) -> Result<(), String> {
         .or_else(|_| std::env::var("HOSTNAME"))
         .unwrap_or_else(|_| "unknown".into());
     store.ensure_agent(&agent_id, &host)?;
-    let mut graph = ProcessGraph::default();
+    let mut graph = store.process_graph();
+    #[cfg(windows)]
+    let mut snapshot_state = crate::Collector::snapshot::SnapshotState::default();
+    #[cfg(windows)]
+    let mut pending_snapshot: Option<crate::Collector::snapshot::SnapshotBatch> = None;
     let mut failures = ChannelFailures::from_store(&store);
     println!(
         "CrystaL Agent starting\nagent_id={agent_id} version={}\ndata_dir={}\njson_state={}\nlog_dir={}\nlog_fallbacks={}\npolicy=observe-only",
@@ -296,19 +300,67 @@ pub fn run_until(cfg: Config, stop: Arc<AtomicBool>) -> Result<(), String> {
             if stop.load(Ordering::Relaxed) {
                 break;
             }
-            if last_snapshot.elapsed() >= cfg.snapshot_every && failures.eligible("snapshot") {
-                match crate::Collector::collect_snapshots(&cfg, &agent_id, &stop) {
-                    Ok(records) => {
+            let snapshot_interval = if pending_snapshot.is_some() {
+                cfg.snapshot_every.max(Duration::from_secs(30))
+            } else {
+                cfg.snapshot_every
+            };
+            if last_snapshot.elapsed() >= snapshot_interval && failures.eligible("snapshot") {
+                // Only a retained candidate may reopen a snapshot archive hold.
+                // Restart-restored holds without that candidate remain operator-visible.
+                if let Some(batch) = &pending_snapshot {
+                    for raw in &batch.records {
+                        if store.health(&raw.source).reason == "archive_error" {
+                            failures.entries.remove(&raw.source);
+                        }
+                    }
+                }
+                match pending_snapshot.take().map(Ok).unwrap_or_else(|| {
+                    crate::Collector::collect_snapshots(&cfg, &agent_id, &stop, &snapshot_state)
+                }) {
+                    Ok(batch) => {
                         failures.recovered(&mut store, "snapshot")?;
+                        for source in ["snapshot.process", "snapshot.network"] {
+                            let mut health = store.health(source);
+                            health.events_seen = health.events_seen.saturating_add(
+                                batch
+                                    .records
+                                    .iter()
+                                    .filter(|raw| raw.source == source)
+                                    .count() as u64,
+                            );
+                            store.save_health(health)?;
+                        }
                         process_records(
                             &mut store,
                             &mut graph,
                             &mut log_archive,
-                            records,
+                            batch.records.clone(),
                             &cfg,
                             &mut failures,
                             &stop,
                         )?;
+                        if batch
+                            .records
+                            .iter()
+                            .all(|raw| store.category_log_written(raw))
+                        {
+                            snapshot_state = batch.next;
+                            for source in ["snapshot.process", "snapshot.network"] {
+                                let mut health = store.health(source);
+                                health.status = "healthy".into();
+                                health.reason = "complete_snapshot".into();
+                                health.last_success = Some(chrono::Utc::now());
+                                health.last_error = None;
+                                health.retry_at = None;
+                                health.consecutive_failures = 0;
+                                store.save_health(health)?;
+                            }
+                        } else {
+                            // Keep the exact candidate, including event IDs. A failed batch
+                            // never becomes the baseline for a later observation.
+                            pending_snapshot = Some(batch);
+                        }
                     }
                     Err(_) => {
                         failures.reject(&mut store, "snapshot", "collection_error", false)?;
@@ -339,28 +391,8 @@ fn ingest(
     let raw = store
         .validate_raw(&raw)
         .map_err(|_| IngestFailure::PrivacyValidation)?;
-    let resolution = if let Some(p) = &n.process {
-        let t = n.event_time.timestamp_millis();
-        graph.resolve(
-            p.pid,
-            p.process_guid.as_deref().unwrap_or(""),
-            p.ppid,
-            p.parent_process_guid.as_deref().unwrap_or(""),
-            t,
-            p.action.as_deref() == Some("terminate"),
-        )
-    } else if let Some(net) = &n.network {
-        graph.resolve(
-            net.pid,
-            net.process_guid.as_deref().unwrap_or(""),
-            0,
-            "",
-            n.event_time.timestamp_millis(),
-            false,
-        )
-    } else {
-        Default::default()
-    };
+    let mut candidate_graph = graph.clone();
+    let resolution = candidate_graph.observe(&n);
     if n.event_type.is_empty() {
         n.event_type = "event".into();
     }
@@ -420,6 +452,7 @@ fn ingest(
         .commit_event(raw, input, checkpoint, archived)
         .map_err(|_| IngestFailure::Storage)?;
     if archived {
+        *graph = candidate_graph;
         let mut health = store.health(&input_source);
         health.committed_events = health
             .committed_events

@@ -300,6 +300,24 @@ impl JsonStore {
     pub(crate) fn has_health(&self, id: &str) -> bool {
         self.doc.collectors.contains_key(id)
     }
+    pub(crate) fn process_graph(&self) -> crate::ProcessGraph::ProcessGraph {
+        let mut graph = crate::ProcessGraph::ProcessGraph::default();
+        let archived: std::collections::HashSet<_> = self
+            .doc
+            .raw_events
+            .iter()
+            .filter(|r| r.archive_written)
+            .map(|r| r.envelope.event_id.as_str())
+            .collect();
+        graph.hydrate(
+            self.doc
+                .analyzed_events
+                .iter()
+                .filter(|r| archived.contains(r.data.normalized.event_id.as_str()))
+                .map(|r| &r.data),
+        );
+        graph
+    }
     #[cfg(windows)]
     pub(crate) fn source_anchor(&self, channel: &str) -> Option<(String, String)> {
         if let Some(cursor) = self.doc.source_cursors.get(channel) {
