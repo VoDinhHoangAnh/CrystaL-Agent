@@ -11,6 +11,25 @@ use std::{
 const MAX_LINE: u64 = 4 * 1024 * 1024;
 const MAX_INDEX_BYTES: u64 = 16 * 1024 * 1024;
 const IO_ERROR: &str = "archive I/O failed; acknowledgement withheld";
+#[derive(Debug)]
+enum OwnershipError {
+    Conflict,
+    Uncertain,
+    // Ownership was confirmed absent under the segment lock; publication failed.
+    DestinationWrite,
+}
+impl From<OwnershipError> for String {
+    fn from(error: OwnershipError) -> Self {
+        match error {
+            OwnershipError::Conflict => "archive belongs to a different managed scope",
+            OwnershipError::Uncertain => {
+                "archive scope ownership uncertain; acknowledgement withheld"
+            }
+            OwnershipError::DestinationWrite => "archive scope publication failed",
+        }
+        .into()
+    }
+}
 #[cfg(test)]
 thread_local! { static FAULT: std::cell::Cell<u8> = const { std::cell::Cell::new(0) }; }
 #[cfg(test)]
@@ -184,11 +203,9 @@ fn scan(path: &Path, limit: usize, keys: &mut BTreeSet<String>) -> Result<(), St
             return Err("archive dedup capacity reached".into());
         }
     }
-    OpenOptions::new()
-        .write(true)
-        .open(path)
-        .and_then(|f| f.sync_all())
-        .map_err(|_| IO_ERROR.into())
+    // Historical import validates existing evidence. It does not acknowledge a
+    // new append or pending transaction; those still require archive sync_all.
+    Ok(())
 }
 impl ArchiveJournal {
     fn valid_limits(&self) -> bool {
@@ -197,22 +214,43 @@ impl ArchiveJournal {
             && (1..=128).contains(&self.limits.segments)
             && (1..=200_000).contains(&self.limits.records)
     }
-    fn own(&self, path: &Path) -> Result<(), String> {
+    fn own(&self, path: &Path) -> Result<(), OwnershipError> {
         let owner = suffixed(path, ".scope");
         let scope = digest(
             fs::canonicalize(&self.directory)
-                .map_err(|_| IO_ERROR)?
+                .map_err(|_| OwnershipError::Uncertain)?
                 .to_string_lossy()
                 .as_bytes(),
         );
-        match read_bounded(&owner, 128)? {
+        match read_bounded(&owner, 128).map_err(|_| OwnershipError::Uncertain)? {
             Some(bytes) if bytes == scope.as_bytes() => {}
-            Some(_) => return Err("archive belongs to a different managed scope".into()),
-            None => atomic_write(&owner, scope.as_bytes())?,
+            Some(bytes) => {
+                return Err(
+                    if std::str::from_utf8(&bytes)
+                        .ok()
+                        .and_then(|s| uuid::Uuid::parse_str(s).ok())
+                        .is_some()
+                    {
+                        OwnershipError::Conflict
+                    } else {
+                        OwnershipError::Uncertain
+                    },
+                );
+            }
+            None => {
+                if atomic_write(&owner, scope.as_bytes()).is_err() {
+                    // Failure after possible publication is not safe for failover.
+                    return Err(match read_bounded(&owner, 128) {
+                        Ok(None) => OwnershipError::DestinationWrite,
+                        _ => OwnershipError::Uncertain,
+                    });
+                }
+            }
         }
         Ok(())
     }
-    fn bootstrap(&self, destinations: &[PathBuf], index: &mut Index) -> Result<(), String> {
+    fn bootstrap(&self, destinations: &[PathBuf], index: &mut Index) -> Result<bool, String> {
+        let mut changed = !index.initialized;
         for directory in destinations {
             let metadata = match directory.metadata() {
                 Ok(m) => m,
@@ -243,6 +281,10 @@ impl ArchiveJournal {
                     return Err("archive segment capacity exceeded".into());
                 }
                 let path = entry.path();
+                let identity = digest(path.to_string_lossy().as_bytes());
+                if index.files.contains(&identity) {
+                    continue;
+                }
                 if entry.metadata().map_err(|_| IO_ERROR)?.len() > self.limits.segment_bytes {
                     return Err(
                         "legacy archive exceeds managed size; preserve and migrate explicitly"
@@ -252,13 +294,12 @@ impl ArchiveJournal {
                 let _guard = lock(&suffixed(&path, ".lock"))?;
                 self.own(&path)?;
                 scan(&path, self.limits.records, &mut index.keys)?;
-                index
-                    .files
-                    .insert(digest(path.to_string_lossy().as_bytes()));
+                index.files.insert(identity);
+                changed = true;
             }
         }
         index.initialized = true;
-        Ok(())
+        Ok(changed)
     }
     fn recover(
         &self,
@@ -388,8 +429,9 @@ impl ArchiveJournal {
             return Err("unsupported archive index or capacity".into());
         }
         self.recover(destinations, &fingerprint, &mut index, privacy)?;
-        if !index.initialized {
-            self.bootstrap(destinations, &mut index)?;
+        // Discover every available unregistered segment before receipt lookup or
+        // rotation. A full/sparse older segment may contain the replayed identity.
+        if self.bootstrap(destinations, &mut index)? {
             save_index(&index_path, &index)?;
         }
         if index.keys.contains(&key) {
@@ -457,8 +499,10 @@ impl ArchiveJournal {
                 Ok(g) => g,
                 Err(_) => continue,
             };
-            if self.own(&path).is_err() {
-                return Err("archive scope ownership unavailable".into());
+            match self.own(&path) {
+                Ok(()) => {}
+                Err(OwnershipError::DestinationWrite) => continue,
+                Err(error) => return Err(error.into()),
             }
             let file_identity = digest(path.to_string_lossy().as_bytes());
             if !index.files.contains(&file_identity) {
@@ -471,11 +515,6 @@ impl ArchiveJournal {
                 index.files.insert(file_identity);
                 save_index(&index_path, &index)?;
                 if index.keys.contains(&key) {
-                    OpenOptions::new()
-                        .write(true)
-                        .open(&path)
-                        .and_then(|f| f.sync_all())
-                        .map_err(|_| IO_ERROR)?;
                     return Ok(());
                 }
             }
@@ -528,6 +567,116 @@ impl ArchiveJournal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn legacy_line(id: &str) -> Vec<u8> {
+        let mut line = serde_json::to_vec(
+            &serde_json::json!({"normalized":input(id).normalized, "padding":"x".repeat(2000)}),
+        )
+        .unwrap();
+        line.push(b'\n');
+        line
+    }
+    #[test]
+    fn targeted_r5_restored_full_sparse_segments() {
+        for segments in [vec![0], vec![0, 2, 5]] {
+            let root = new_root();
+            fs::create_dir(root.join("offline")).unwrap();
+            let bytes = legacy_line("A");
+            for segment in &segments {
+                fs::write(
+                    root.join("offline").join(file_name("Sysmon", *segment)),
+                    legacy_line(&format!("{}", (b'A' + *segment as u8) as char)),
+                )
+                .unwrap();
+            }
+            fs::write(root.join("logs"), b"offline").unwrap();
+            archive(&root)
+                .with_limits(bytes.len() as u64, 8, 30)
+                .append(&input("B"))
+                .unwrap();
+            fs::remove_file(root.join("logs")).unwrap();
+            fs::rename(root.join("offline"), root.join("logs")).unwrap();
+            for segment in &segments {
+                let id = format!("{}", (b'A' + *segment as u8) as char);
+                archive(&root)
+                    .with_limits(bytes.len() as u64, 8, 30)
+                    .append(&input(&id))
+                    .unwrap();
+            }
+            assert_eq!(count(&root), segments.len() + 1);
+            archive(&root)
+                .with_limits(bytes.len() as u64, 8, 30)
+                .append(&input("A"))
+                .unwrap();
+            assert_eq!(count(&root), segments.len() + 1);
+        }
+    }
+    #[test]
+    fn targeted_r5_scope_write_failure_can_fallback() {
+        let root = new_root();
+        fs::create_dir_all(root.join("logs/Sysmon.log.scope.tmp")).unwrap();
+        archive(&root).append(&input("A")).unwrap();
+        assert_eq!(count(&root), 1);
+        assert!(root.join("fallback/Sysmon.log").exists());
+        for owner in ["corrupt".to_owned(), uuid::Uuid::new_v4().to_string()] {
+            fs::write(root.join("logs/Sysmon.log.scope"), owner).unwrap();
+            assert!(archive(&root).append(&input("B")).is_err());
+            assert_eq!(count(&root), 1);
+        }
+    }
+    #[test]
+    #[cfg(windows)]
+    fn targeted_r5_read_only_legacy_bootstrap() {
+        let root = new_root();
+        fs::create_dir(root.join("logs")).unwrap();
+        let path = root.join("logs/Sysmon.log");
+        fs::write(&path, legacy_line("A")).unwrap();
+        let original = fs::metadata(&path).unwrap().permissions();
+        let mut readonly = original.clone();
+        readonly.set_readonly(true);
+        fs::set_permissions(&path, readonly).unwrap();
+        let result = (|| {
+            archive(&root).append(&input("A"))?;
+            archive(&root).append(&input("B"))?;
+            archive(&root).append(&input("A"))?;
+            Ok::<_, String>(())
+        })();
+        fs::set_permissions(&path, original).unwrap();
+        result.unwrap();
+        assert_eq!(count(&root), 2);
+        assert!(root.join("fallback/Sysmon.log").exists());
+    }
+    #[test]
+    #[cfg(windows)]
+    fn targeted_r5_unreadable_history_and_pending_stay_closed() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = new_root();
+        fs::create_dir(root.join("logs")).unwrap();
+        let path = root.join("logs/Sysmon.log");
+        fs::write(&path, legacy_line("A")).unwrap();
+        let exclusive = OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&path)
+            .unwrap();
+        assert!(archive(&root).append(&input("B")).is_err());
+        drop(exclusive);
+        assert_eq!(count(&root), 1);
+        archive(&root).append(&input("A")).unwrap();
+        inject_failure(2);
+        assert!(archive(&root).append(&input("B")).is_err());
+        let original = fs::metadata(&path).unwrap().permissions();
+        let mut readonly = original.clone();
+        readonly.set_readonly(true);
+        fs::set_permissions(&path, readonly).unwrap();
+        let result = archive(&root).append(&input("B"));
+        fs::set_permissions(&path, original).unwrap();
+        assert!(result.is_err());
+        assert!(root.join("control/append.pending").exists());
+        assert!(!root.join("fallback/Sysmon.log").exists());
+        archive(&root).append(&input("B")).unwrap();
+        assert_eq!(count(&root), 2);
+    }
 
     #[test]
     fn index_write_failure_does_not_ack_and_reopens_safely() {
