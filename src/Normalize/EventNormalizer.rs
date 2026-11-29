@@ -20,7 +20,7 @@ pub(crate) fn event_metadata(xml: &str) -> Result<(i64, i64, Option<DateTime<Utc
     Ok((
         num(&system, "EventID"),
         record,
-        parse_time(get(&system, "SystemTime")),
+        Some(parse_time(get(&system, "SystemTime")).ok_or("invalid source timestamp")?),
     ))
 }
 
@@ -119,7 +119,7 @@ pub fn normalize(raw: &RawEnvelope, cfg: &Config) -> Result<Normalized, String> 
     cfg.privacy_policy().sanitize(&out)
 }
 
-fn parse_event_xml(xml: &str) -> Result<ParsedEvent, Box<dyn std::error::Error>> {
+pub(crate) fn parse_event_xml(xml: &str) -> Result<ParsedEvent, Box<dyn std::error::Error>> {
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(false);
     let mut stack = Vec::<String>::new();
@@ -130,7 +130,8 @@ fn parse_event_xml(xml: &str) -> Result<ParsedEvent, Box<dyn std::error::Error>>
         match reader.read_event()? {
             Event::Start(e) => {
                 let tag = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
-                if tag == "Provider"
+                if stack == ["Event", "System"]
+                    && tag == "Provider"
                     && let Some(attr) = e
                         .attributes()
                         .flatten()
@@ -153,7 +154,8 @@ fn parse_event_xml(xml: &str) -> Result<ParsedEvent, Box<dyn std::error::Error>>
                         })
                         .transpose()?;
                 }
-                if tag == "TimeCreated"
+                if stack == ["Event", "System"]
+                    && tag == "TimeCreated"
                     && let Some(attr) = e
                         .attributes()
                         .flatten()
@@ -169,7 +171,8 @@ fn parse_event_xml(xml: &str) -> Result<ParsedEvent, Box<dyn std::error::Error>>
             }
             Event::Empty(e) => {
                 let tag = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
-                if tag == "Provider"
+                if stack == ["Event", "System"]
+                    && tag == "Provider"
                     && let Some(attr) = e
                         .attributes()
                         .flatten()
@@ -181,7 +184,8 @@ fn parse_event_xml(xml: &str) -> Result<ParsedEvent, Box<dyn std::error::Error>>
                             .into_owned(),
                     );
                 }
-                if tag == "TimeCreated"
+                if stack == ["Event", "System"]
+                    && tag == "TimeCreated"
                     && let Some(attr) = e
                         .attributes()
                         .flatten()
@@ -231,7 +235,9 @@ fn append_field(
         && let Some(key) = name
     {
         data.entry(key.clone()).or_default().push_str(text);
-    } else if stack.iter().any(|s| s == "System")
+    } else if stack.len() == 3
+        && stack[0] == "Event"
+        && stack[1] == "System"
         && let Some(key) = stack.last()
     {
         system.entry(key.clone()).or_default().push_str(text);
@@ -412,4 +418,34 @@ fn extract_sha(h: &str) -> Option<String> {
         k.eq_ignore_ascii_case("SHA256")
             .then(|| v.to_ascii_lowercase())
     })
+}
+
+#[cfg(test)]
+mod r3_tests {
+    use super::*;
+    #[test]
+    fn r3_source_time_is_required() {
+        for time in ["", "not-a-date"] {
+            let xml = format!(
+                "<Event><System><EventID>1</EventID><EventRecordID>7</EventRecordID><TimeCreated SystemTime=\"{time}\"/></System></Event>"
+            );
+            assert!(
+                event_metadata(&xml).is_err(),
+                "invalid time must not become collection time"
+            );
+        }
+    }
+    #[test]
+    fn r3_timestamp_forms_are_utc() {
+        for end in ["/>", "></TimeCreated>"] {
+            let xml = format!(
+                "<Event><System><EventID>1</EventID><EventRecordID>7</EventRecordID><TimeCreated SystemTime=\"2026-11-29T10:11:12.1234567+07:00\"{end}</System></Event>"
+            );
+            let (_, _, time) = event_metadata(&xml).unwrap();
+            assert_eq!(
+                time.unwrap().to_rfc3339(),
+                "2026-11-29T03:11:12.123456700+00:00"
+            );
+        }
+    }
 }

@@ -216,8 +216,8 @@ fn parse_events(path: &Path) -> Result<Vec<EventGroup>, Box<dyn Error>> {
                 let value = value.trim().trim_start_matches('[').trim_end_matches(']');
                 group.event_ids = value
                     .split(',')
-                    .filter_map(|part| part.trim().parse().ok())
-                    .collect();
+                    .map(|part| part.trim().parse())
+                    .collect::<Result<Vec<_>, _>>()?;
             }
             other => {
                 return Err(format!(

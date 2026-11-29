@@ -46,9 +46,12 @@ impl ChannelFailures {
         failures
     }
     fn eligible(&self, source: &str) -> bool {
-        self.entries
-            .get(source)
-            .is_none_or(|(attempts, next)| *attempts < 3 && Instant::now() >= *next)
+        self.entries.get(source).is_none_or(|(attempts, next)| {
+            Instant::now() >= *next
+                && (*attempts < 3
+                    || (!source.starts_with("snapshot.")
+                        && next.elapsed() >= Duration::from_secs(300)))
+        })
     }
     fn reject(
         &mut self,
@@ -73,8 +76,23 @@ impl ChannelFailures {
             collector_id: source.into(),
             status: "degraded".into(),
             reason: reason.into(),
-            events_seen: 0,
+            events_seen: store.health(source).events_seen,
             last_error: Some("source held; checkpoint not advanced".into()),
+            consecutive_failures: store.health(source).consecutive_failures.saturating_add(1),
+            checkpoint_position: store.checkpoint(source),
+            retry_at: if source.starts_with("snapshot.") && permanent {
+                None
+            } else {
+                Some(
+                    chrono::Utc::now()
+                        + chrono::Duration::seconds(if permanent || previous >= 2 {
+                            330
+                        } else {
+                            30
+                        }),
+                )
+            },
+            ..store.health(source)
         })
     }
     fn recovered(&mut self, store: &mut JsonStore, source: &str) -> Result<(), String> {
@@ -83,8 +101,12 @@ impl ChannelFailures {
                 collector_id: source.into(),
                 status: "healthy".into(),
                 reason: "recovered".into(),
-                events_seen: 0,
+                events_seen: store.health(source).events_seen,
                 last_error: None,
+                retry_at: None,
+                consecutive_failures: 0,
+                last_success: Some(chrono::Utc::now()),
+                ..store.health(source)
             })?;
         }
         Ok(())
@@ -144,7 +166,24 @@ fn process_event_batches(
             continue;
         }
         match batch.records {
-            Ok(records) => process_records(store, graph, archive, records, cfg, failures, stop)?,
+            Ok(records) => {
+                let mut health = store.health(&batch.channel);
+                health.events_seen = health.events_seen.saturating_add(records.len() as u64);
+                store.save_health(health)?;
+                process_records(store, graph, archive, records, cfg, failures, stop)?;
+                if failures.eligible(&batch.channel) {
+                    failures.recovered(store, &batch.channel)?;
+                    let mut health = store.health(&batch.channel);
+                    health.status = "healthy".into();
+                    health.reason = "query_succeeded".into();
+                    health.last_success = Some(chrono::Utc::now());
+                    health.last_error = None;
+                    health.retry_at = None;
+                    health.consecutive_failures = 0;
+                    health.checkpoint_position = store.checkpoint(&batch.channel);
+                    store.save_health(health)?;
+                }
+            }
             Err(error) => {
                 let privacy = matches!(
                     error,
@@ -155,6 +194,8 @@ fn process_event_batches(
                     &batch.channel,
                     if privacy {
                         "privacy_validation"
+                    } else if let crate::Collector::CollectionFailure::Source(error) = error {
+                        error.code()
                     } else {
                         "collection_error"
                     },
@@ -348,7 +389,16 @@ fn ingest(
         raw.source_event_key
             .rsplit_once('|')
             .and_then(|(channel, value)| {
-                value.parse::<i64>().ok().map(|id| (channel.to_owned(), id))
+                value.parse::<i64>().ok().map(|id| {
+                    (
+                        if raw.source_event_key.starts_with("v2:") {
+                            raw.source.clone()
+                        } else {
+                            channel.to_owned()
+                        },
+                        id,
+                    )
+                })
             })
     } else {
         None
@@ -358,16 +408,28 @@ fn ingest(
             .validate_checkpoint(channel, *record_id)
             .map_err(|_| IngestFailure::PrivacyValidation)?;
     }
-    let archived = if store.category_log_written(&raw) {
+    let previously_archived = store.category_log_written(&raw);
+    let archived = if previously_archived {
         true
     } else {
         crate::Repository::LogArchive::append(log_archive, &input).is_ok()
     };
     let checkpoint = if archived { checkpoint } else { None };
+    let input_source = raw.source.clone();
     store
         .commit_event(raw, input, checkpoint, archived)
         .map_err(|_| IngestFailure::Storage)?;
     if archived {
+        let mut health = store.health(&input_source);
+        health.committed_events = health
+            .committed_events
+            .saturating_add(u64::from(!previously_archived));
+        health.checkpoint_position = store.checkpoint(&input_source);
+        if store.has_health(&input_source) {
+            store
+                .save_health(health)
+                .map_err(|_| IngestFailure::Storage)?;
+        }
         Ok(())
     } else {
         Err(IngestFailure::Archive)
@@ -399,14 +461,9 @@ pub fn status(cfg: &Config) -> Result<(), Box<dyn Error>> {
             .map(|t| t.to_rfc3339())
             .unwrap_or_else(|| "none".into())
     );
+    println!("liveness=unknown health_is_last_persisted_observation=true");
     for h in s.collectors {
-        println!(
-            "collector={} status={} events={} error={}",
-            h.collector_id,
-            h.status,
-            h.events_seen,
-            h.last_error.unwrap_or_default()
-        );
+        println!("{}", serde_json::to_string(&h)?);
     }
     Ok(())
 }
@@ -415,6 +472,55 @@ pub fn status(cfg: &Config) -> Result<(), Box<dyn Error>> {
 mod privacy_tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    #[cfg(windows)]
+    fn r3_batch_checkpoint_restart_and_replay() {
+        let cfg = test_config();
+        let mut store = JsonStore::open_with_policy(&cfg.json_path, cfg.privacy_policy()).unwrap();
+        let mut graph = ProcessGraph::default();
+        let mut archive = FileLogArchive::new(cfg.log_dir.clone(), vec![], 0);
+        let mut failures = ChannelFailures::default();
+        let make = |record| {
+            crate::Collector::source::envelope(format!("<Event><System><Provider Name=\"Microsoft-Windows-Security-Auditing\"/><EventID>4688</EventID><EventRecordID>{record}</EventRecordID><TimeCreated SystemTime=\"2026-11-29T00:00:00Z\"/><Channel>Security</Channel><Computer>synthetic</Computer></System></Event>"), "Security", &[4688], "generation-a", "synthetic-agent").unwrap()
+        };
+        for ids in [vec![1, 10], vec![10, 501]] {
+            process_event_batches(
+                &mut store,
+                &mut graph,
+                &mut archive,
+                vec![crate::Collector::ChannelBatch {
+                    channel: "Security".into(),
+                    records: Ok(ids.into_iter().map(make).collect()),
+                }],
+                &cfg,
+                &mut failures,
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+        }
+        assert_eq!(store.checkpoint("Security"), 501);
+        assert_eq!(store.stats().raw_count, 3);
+        assert_eq!(store.health("Security").committed_events, 3);
+        assert_eq!(store.health("Security").status, "healthy");
+        let cursor = store.source_anchor("Security").unwrap();
+        drop(store);
+        let store = JsonStore::open_with_policy(&cfg.json_path, cfg.privacy_policy()).unwrap();
+        assert_eq!(store.source_anchor("Security").unwrap(), cursor);
+        assert_eq!(store.checkpoint("Security"), 501);
+        drop(store);
+        fs::remove_dir_all(cfg.data_dir).unwrap();
+    }
+
+    #[test]
+    fn r3_eventlog_hold_reprobes_but_snapshot_hold_does_not_skip() {
+        let mut failures = ChannelFailures::default();
+        let old = Instant::now() - Duration::from_secs(331);
+        failures.entries.insert("Security".into(), (3, old));
+        failures.entries.insert("snapshot.process".into(), (3, old));
+        assert!(failures.eligible("Security"));
+        assert!(!failures.eligible("snapshot.process"));
+    }
 
     #[test]
     fn round3_depth_rejection_precedes_archive_and_contains_channel_failure() {

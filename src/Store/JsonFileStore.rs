@@ -66,6 +66,8 @@ struct Document {
     #[serde(default)]
     checkpoints: HashMap<String, Checkpoint>,
     #[serde(default)]
+    source_cursors: HashMap<String, (String, String)>,
+    #[serde(default)]
     collectors: HashMap<String, CollectorHealth>,
     #[serde(default)]
     tracked_entities: Vec<TrackedEntity>,
@@ -77,12 +79,13 @@ struct Document {
 impl Default for Document {
     fn default() -> Self {
         Self {
-            schema_version: 1,
+            schema_version: 2,
             updated_at: Some(Utc::now()),
             agents: vec![],
             raw_events: vec![],
             analyzed_events: vec![],
             checkpoints: HashMap::new(),
+            source_cursors: HashMap::new(),
             collectors: HashMap::new(),
             tracked_entities: vec![],
             findings: HashMap::new(),
@@ -91,7 +94,7 @@ impl Default for Document {
     }
 }
 fn schema_version() -> u32 {
-    1
+    2
 }
 
 // Document -> collection -> record. RawEnvelope/PersistInput have one more
@@ -193,7 +196,8 @@ impl JsonStore {
             }
             (None, None) => (Document::default(), false),
         };
-        let doc = privacy.sanitize(&doc)?;
+        let mut doc = privacy.sanitize(&doc)?;
+        doc.schema_version = schema_version();
         if recover_tmp {
             // Keep the recoverable R1 temporary state until a sanitized replacement is durable.
             let mut recovery_name = path.as_os_str().to_os_string();
@@ -247,6 +251,11 @@ impl JsonStore {
                     && current.reason == health.reason
                     && current.events_seen == health.events_seen
                     && current.last_error == health.last_error
+                    && current.committed_events == health.committed_events
+                    && current.consecutive_failures == health.consecutive_failures
+                    && current.last_success == health.last_success
+                    && current.retry_at == health.retry_at
+                    && current.checkpoint_position == health.checkpoint_position
             })
         {
             return Ok(());
@@ -277,6 +286,36 @@ impl JsonStore {
             .get(id)
             .map(|c| c.record_id)
             .unwrap_or(0)
+    }
+    pub(crate) fn health(&self, id: &str) -> CollectorHealth {
+        self.doc
+            .collectors
+            .get(id)
+            .cloned()
+            .unwrap_or_else(|| CollectorHealth {
+                collector_id: id.into(),
+                ..Default::default()
+            })
+    }
+    pub(crate) fn has_health(&self, id: &str) -> bool {
+        self.doc.collectors.contains_key(id)
+    }
+    #[cfg(windows)]
+    pub(crate) fn source_anchor(&self, channel: &str) -> Option<(String, String)> {
+        if let Some(cursor) = self.doc.source_cursors.get(channel) {
+            return Some(cursor.clone());
+        }
+        let record = self.doc.raw_events.iter().find(|r| {
+            r.envelope.source == channel
+                && r.envelope
+                    .source_event_key
+                    .rsplit_once('|')
+                    .is_some_and(|(_, id)| id.parse::<i64>().ok() == Some(self.checkpoint(channel)))
+        })?;
+        Some((
+            String::new(),
+            crate::Collector::source::metadata_identity(record.envelope.xml.as_deref()?).ok()?,
+        ))
     }
     pub fn category_log_written(&self, event: &RawEnvelope) -> bool {
         self.doc
@@ -320,6 +359,16 @@ impl JsonStore {
         if let Some((channel, record_id)) = checkpoint
             && record_id > self.checkpoint(&channel)
         {
+            if let Some(payload) = &raw.payload
+                && let (Some(generation), Some(fingerprint)) = (
+                    payload.get("source_generation").and_then(|v| v.as_str()),
+                    payload.get("source_fingerprint").and_then(|v| v.as_str()),
+                )
+            {
+                self.doc
+                    .source_cursors
+                    .insert(channel.clone(), (generation.into(), fingerprint.into()));
+            }
             self.doc.checkpoints.insert(
                 channel,
                 Checkpoint {
@@ -491,7 +540,7 @@ fn read_document(path: &Path) -> Result<Option<Document>, String> {
     let doc: Option<Document> = serde_json::from_slice(&bytes).ok();
     if doc
         .as_ref()
-        .is_some_and(|doc| doc.schema_version != schema_version())
+        .is_some_and(|doc| !matches!(doc.schema_version, 1 | 2))
     {
         return Err(format!("unsupported state schema at {}", path.display()));
     }

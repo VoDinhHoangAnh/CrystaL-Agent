@@ -22,6 +22,7 @@ static PREVIOUS_PROCESSES: OnceLock<Mutex<HashMap<i64, ProcessFacts>>> = OnceLoc
 pub enum CollectionFailure {
     PrivacyValidation,
     Collection,
+    Source(super::source::SourceError),
 }
 
 pub struct ChannelBatch {
@@ -53,7 +54,7 @@ pub fn collect_event_logs(
         if !eligible(&channel) {
             continue;
         }
-        let records = collect_channel(&channel, &ids, store.checkpoint(&channel), agent_id, stop);
+        let records = collect_channel(&channel, &ids, store, agent_id, stop);
         out.push(ChannelBatch { channel, records });
     }
     out
@@ -62,65 +63,60 @@ pub fn collect_event_logs(
 fn collect_channel(
     channel: &str,
     ids: &[u32],
-    checkpoint: i64,
+    store: &JsonStore,
     agent_id: &str,
     stop: &AtomicBool,
 ) -> Result<Vec<RawEnvelope>, CollectionFailure> {
-    let mut out = Vec::new();
-    let id_query = ids
-        .iter()
-        .map(|id| format!("EventID={id}"))
-        .collect::<Vec<_>>()
-        .join(" or ");
-    let xpath = if checkpoint > 0 {
-        format!("*[System[(EventRecordID > {checkpoint}) and ({id_query})]]")
-    } else {
-        format!("*[System[({id_query})]]")
+    use super::source::*;
+    let collect = || -> Result<Vec<RawEnvelope>, SourceError> {
+        let generation = source_generation(channel)?;
+        let checkpoint = store.checkpoint(channel);
+        if checkpoint > 0 {
+            let (saved_generation, fingerprint) =
+                store.source_anchor(channel).ok_or(SourceError::Gap)?;
+            let anchor = query(
+                channel,
+                &format!("*[System[EventRecordID={checkpoint}]]"),
+                false,
+                1,
+                stop,
+            )?;
+            verify_anchor(
+                if saved_generation.is_empty() {
+                    &generation
+                } else {
+                    &saved_generation
+                },
+                &generation,
+                &fingerprint,
+                &anchor,
+            )?;
+        }
+        let events = query(
+            channel,
+            &query_filter(channel, ids, checkpoint)?,
+            false,
+            500,
+            stop,
+        )?;
+        let mut previous = checkpoint;
+        let mut records = Vec::new();
+        for xml in events {
+            let raw = envelope(xml, channel, ids, &generation, agent_id)?;
+            let (_, record, _) = crate::Normalize::event_metadata(raw.xml.as_deref().unwrap())
+                .map_err(|_| SourceError::InvalidTime)?;
+            if record <= previous {
+                return Err(SourceError::InvalidIdentity);
+            }
+            previous = record;
+            records.push(raw);
+        }
+        if source_generation(channel)? != generation {
+            return Err(SourceError::Reset);
+        }
+        Ok(records)
     };
-    let query = format!("/q:{xpath}");
-    let mut command = Command::new("wevtutil.exe");
-    command.args(["qe", channel, &query, "/rd:false", "/c:500", "/f:xml"]);
-    let output =
-        run_command_interruptible(command, stop).map_err(|_| CollectionFailure::Collection)?;
-    if !output.status.success() {
-        let detail = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-        if detail.to_ascii_lowercase().contains("no events")
-            || detail.to_ascii_lowercase().contains("no matching events")
-        {
-            return Ok(out);
-        }
-        if detail.contains("15007") {
-            return Ok(out);
-        }
-        if detail.to_ascii_lowercase().contains("access is denied") {
-            return Err(CollectionFailure::Collection);
-        }
-        return Err(CollectionFailure::Collection);
-    }
-    let text = String::from_utf8(output.stdout).map_err(|_| CollectionFailure::Collection)?;
-    for xml in split_events(&text).map_err(|_| CollectionFailure::PrivacyValidation)? {
-        let (event_code, record_id, timestamp) = crate::Normalize::event_metadata(&xml)
-            .map_err(|_| CollectionFailure::PrivacyValidation)?;
-        if record_id <= checkpoint {
-            continue;
-        }
-        let event_time = timestamp.unwrap_or_else(Utc::now);
-        let event_uid = format!("{channel}:{record_id}:{event_code}");
-        out.push(RawEnvelope {
-            event_id: event_uid.clone(),
-            agent_id: agent_id.into(),
-            source: channel.into(),
-            source_event_key: format!("{channel}|{record_id}"),
-            event_time,
-            observed_at: Utc::now(),
-            schema_version: SCHEMA_VERSION,
-            kind: "winevent".into(),
-            snapshot: false,
-            xml: Some(xml),
-            payload: None,
-        });
-    }
-    Ok(out)
+    collect().map_err(CollectionFailure::Source)
 }
 
 pub fn collect_snapshots(
@@ -203,7 +199,10 @@ pub fn collect_snapshots(
     Ok(out)
 }
 
-fn run_command_interruptible(mut command: Command, stop: &AtomicBool) -> Result<Output, String> {
+pub(crate) fn run_command_interruptible(
+    mut command: Command,
+    stop: &AtomicBool,
+) -> Result<Output, String> {
     let mut child = command
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -353,7 +352,7 @@ fn snapshot_process(agent_id: &str, p: &ProcessFacts, now: DateTime<Utc>) -> Raw
         payload: Some(json!({"process":p})),
     }
 }
-fn split_events(text: &str) -> Result<Vec<String>, String> {
+pub(crate) fn split_events(text: &str) -> Result<Vec<String>, String> {
     use quick_xml::{Reader, events::Event};
     const INVALID: &str = "invalid event XML batch; batch not acknowledged";
     let mut reader = Reader::from_str(text);

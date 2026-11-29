@@ -180,6 +180,16 @@ pub struct CollectorHealth {
     pub events_seen: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
+    #[serde(default)]
+    pub committed_events: u64,
+    #[serde(default)]
+    pub consecutive_failures: u64,
+    #[serde(default)]
+    pub checkpoint_position: i64,
+    #[serde(default)]
+    pub last_success: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub retry_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]

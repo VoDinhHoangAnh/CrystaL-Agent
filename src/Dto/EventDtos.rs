@@ -9,4 +9,6 @@ pub struct EventSourceStatus {
     pub channel_present: bool,
     pub sample_found: bool,
     pub access_denied: bool,
+    pub accessible: bool,
+    pub state: String,
 }

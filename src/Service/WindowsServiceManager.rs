@@ -61,15 +61,24 @@ pub fn run_service(cfg: crate::Config::Config) -> Result<(), Box<dyn Error>> {
             0,
             std::time::Duration::default(),
         ));
-        if let (Some(cfg), Some(stop)) = (CONFIG.get(), STOP.get()) {
-            let _ = crate::Agent::run_until(cfg.clone(), stop.clone());
-        }
-        let _ = status_handle.set_service_status(status(
+        let result = if let (Some(cfg), Some(stop)) = (CONFIG.get(), STOP.get()) {
+            crate::Agent::run_until(cfg.clone(), stop.clone())
+        } else {
+            Err("service initialization failed".into())
+        };
+        let code = runtime_exit_code(&result);
+        let mut stopped = status(
             ServiceState::Stopped,
             ServiceControlAccept::empty(),
             0,
             std::time::Duration::default(),
-        ));
+        );
+        stopped.exit_code = if code == 0 {
+            ServiceExitCode::Win32(0)
+        } else {
+            ServiceExitCode::ServiceSpecific(code)
+        };
+        let _ = status_handle.set_service_status(stopped);
     }
     service_dispatcher::start(SERVICE_NAME, ffi_service_main)?;
     Ok(())
@@ -134,4 +143,19 @@ fn sc(args: &[&str]) -> Result<(), Box<dyn Error>> {
         return Err("service command failed; stderr omitted by privacy policy".into());
     }
     Ok(())
+}
+
+#[cfg(any(windows, test))]
+fn runtime_exit_code(result: &Result<(), String>) -> u32 {
+    if result.is_ok() { 0 } else { 1 }
+}
+#[cfg(test)]
+mod r3_tests {
+    #[test]
+    fn scm_result_mapping() {
+        assert_eq!(super::runtime_exit_code(&Ok(())), 0);
+        for error in ["initialization", "storage", "runtime", "unfiltered payload"] {
+            assert_eq!(super::runtime_exit_code(&Err(error.into())), 1);
+        }
+    }
 }
