@@ -9,6 +9,7 @@ pub enum SourceError {
     Disabled,
     AccessDenied,
     Query,
+    PrivacyValidation,
     InvalidIdentity,
     InvalidTime,
     Reset,
@@ -21,6 +22,7 @@ impl SourceError {
             Self::Disabled => "channel_disabled",
             Self::AccessDenied => "access_denied",
             Self::Query => "query_failed",
+            Self::PrivacyValidation => "privacy_validation",
             Self::InvalidIdentity => "invalid_source_identity",
             Self::InvalidTime => "invalid_source_time",
             Self::Reset => "source_generation_changed",
@@ -159,7 +161,7 @@ pub fn query(
         return Err(classify_error(output.status.code().unwrap_or(1) as u32));
     }
     let text = String::from_utf8(output.stdout).map_err(|_| SourceError::Query)?;
-    super::WindowsEventCollector::split_events(&text).map_err(|_| SourceError::Query)
+    super::WindowsEventCollector::split_events(&text).map_err(|_| SourceError::PrivacyValidation)
 }
 pub fn metadata_identity(xml: &str) -> Result<String, SourceError> {
     let (system, _) =
@@ -182,6 +184,15 @@ pub fn metadata_identity(xml: &str) -> Result<String, SourceError> {
                 .ok_or(SourceError::InvalidIdentity)
         })
         .collect::<Result<Vec<_>, _>>()?;
+    // Identity material must survive the privacy boundary unchanged. Do not
+    // retain a digest of a recognized credential hidden in source metadata.
+    if crate::Privacy::PrivacyPolicy::default()
+        .sanitize(&values)
+        .map_err(|_| SourceError::PrivacyValidation)?
+        != values
+    {
+        return Err(SourceError::InvalidIdentity);
+    }
     Ok(uuid::Uuid::new_v5(
         &uuid::Uuid::NAMESPACE_OID,
         &serde_json::to_vec(&values).map_err(|_| SourceError::InvalidIdentity)?,
@@ -208,6 +219,14 @@ pub fn envelope(
         return Err(SourceError::InvalidIdentity);
     }
     let fingerprint = metadata_identity(&xml)?;
+    let identity_material = (agent.to_owned(), generation.to_owned());
+    if crate::Privacy::PrivacyPolicy::default()
+        .sanitize(&identity_material)
+        .map_err(|_| SourceError::PrivacyValidation)?
+        != identity_material
+    {
+        return Err(SourceError::InvalidIdentity);
+    }
     let identity = uuid::Uuid::new_v5(
         &uuid::Uuid::NAMESPACE_OID,
         &serde_json::to_vec(&(agent, generation, &fingerprint))
@@ -270,6 +289,9 @@ mod tests {
         };
         assert_eq!(make("a").event_id, make("a").event_id);
         assert_ne!(make("a").event_id, make("b").event_id);
+        assert!(
+            metadata_identity(&xml(7).replace("test-host", "password=SYNTHETIC_METADATA")).is_err()
+        );
         assert!(envelope(xml(7), "Security", &[1], "a", "host").is_err());
         assert!(
             envelope(

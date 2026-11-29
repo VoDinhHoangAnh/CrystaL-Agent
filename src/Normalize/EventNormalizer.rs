@@ -36,7 +36,7 @@ pub fn normalize(raw: &RawEnvelope, cfg: &Config) -> Result<Normalized, String> 
         source_event_key: raw.source_event_key.clone(),
         event_time: raw.event_time,
         observed_at: raw.observed_at,
-        schema_version: SCHEMA_VERSION,
+        schema_version: raw.schema_version.max(SCHEMA_VERSION),
         snapshot: raw.snapshot,
         ..Default::default()
     };

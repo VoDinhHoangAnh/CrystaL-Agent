@@ -109,7 +109,10 @@ fn collect_channel(
         }
         Ok(records)
     };
-    collect().map_err(CollectionFailure::Source)
+    collect().map_err(|error| match error {
+        SourceError::PrivacyValidation => CollectionFailure::PrivacyValidation,
+        error => CollectionFailure::Source(error),
+    })
 }
 
 pub fn collect_snapshots(
