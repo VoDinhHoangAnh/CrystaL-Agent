@@ -85,7 +85,52 @@ impl PrivacyPolicy {
                         Ok(Value::Number(_) | Value::Bool(_) | Value::Null)
                     )
                 });
-                if body.starts_with(['"', '{', '[']) || ch == '[' && scalar_array {
+                // In arbitrary text, an object needs member syntax, not just a
+                // brace followed by a type expression, string or nested block.
+                // Inner spans are still scanned, so malformed nested carriers
+                // cannot hide behind an accepted script block. Explicit payload
+                // and XML carriers are validated separately in json().
+                let object_member = if ch == '{' && body.starts_with('"') {
+                    let mut key = serde_json::Deserializer::from_str(body).into_iter::<String>();
+                    let end = match key.next() {
+                        Some(Ok(_))
+                            if !body[..key.byte_offset()].contains('`')
+                                || body[key.byte_offset()..].trim_start().starts_with(':') =>
+                        {
+                            Some(key.byte_offset())
+                        }
+                        // Backslashes in PowerShell quoted paths are literal.
+                        // Recognize a closed text statement without interpreting
+                        // an invalid JSON string/key as a structured value.
+                        _ => {
+                            let mut escaped = false;
+                            body[1..].char_indices().find_map(|(offset, ch)| {
+                                if escaped {
+                                    escaped = false;
+                                    None
+                                } else if ch == '`' {
+                                    escaped = true;
+                                    None
+                                } else if ch == '"' {
+                                    Some(offset + 2)
+                                } else {
+                                    None
+                                }
+                            })
+                        }
+                    };
+                    // Only clear statement delimiters disambiguate a
+                    // quoted statement. Missing colons/unterminated members stay
+                    // fail-closed, including escaped sensitive JSON keys.
+                    end.is_none_or(|end| {
+                        let rest = &body[end..];
+                        !rest.trim_start().starts_with(['}', ';', '|', '&'])
+                    })
+                } else {
+                    false
+                };
+                if object_member || ch == '[' && (body.starts_with(['"', '{', '[']) || scalar_array)
+                {
                     return Err(INVALID.into());
                 }
             }

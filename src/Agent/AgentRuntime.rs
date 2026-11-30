@@ -784,6 +784,109 @@ mod privacy_tests {
     }
 
     #[test]
+    #[cfg(windows)]
+    fn live_powershell_pagination_and_rejection_checkpoint() {
+        use crate::Collector::source::{SourceError, decode_xml_output, envelope};
+        const CHANNEL: &str = "Microsoft-Windows-Sysmon/Operational";
+        const CANARY: &str = "LIVE_PAGINATION_SECRET";
+        let cfg = test_config();
+        let mut store = JsonStore::open_with_policy(&cfg.json_path, cfg.privacy_policy()).unwrap();
+        let mut archive = FileLogArchive::new(cfg.log_dir.clone(), vec![], 0)
+            .with_privacy_policy(cfg.privacy_policy());
+        let mut graph = ProcessGraph::default();
+        let mut failures = ChannelFailures::default();
+        let make_xml = |id: i64, command: &str| {
+            let command = quick_xml::escape::escape(command);
+            format!(
+                "<Event><System><Provider Name=\"Microsoft-Windows-Sysmon\"/><EventID>1</EventID><EventRecordID>{id}</EventRecordID><TimeCreated SystemTime=\"2026-11-30T00:00:00Z\"/><Channel>{CHANNEL}</Channel><Computer>synthetic</Computer></System><EventData><Data Name=\"CommandLine\">{command}</Data><Data Name=\"ParentCommandLine\">{command}</Data></EventData></Event>"
+            )
+        };
+        let decode = |xml: String| {
+            let bytes: Vec<_> = xml.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            decode_xml_output(&bytes).and_then(|events| {
+                events
+                    .into_iter()
+                    .map(|xml| {
+                        envelope(xml, CHANNEL, &[1], "synthetic-generation", "synthetic-host")
+                    })
+                    .collect::<Result<Vec<_>, SourceError>>()
+            })
+        };
+        for (first, last) in [(1, 500), (501, 502), (500, 502)] {
+            let xml = (first..=last).map(|id| {
+                let command = match id {
+                    499 => "{ [System.IO.File]::Exists('safe.txt') }",
+                    500 => "try { [Console]::OutputEncoding=[System.Text.Encoding]::UTF8 } catch {}",
+                    501 => "{ \"safe\"; { $token='LIVE_PAGINATION_SECRET' } } --safe keep",
+                    502 => "{ { [Some.Type]::Method() }; 'Bearer LIVE_PAGINATION_SECRET' } --safe keep",
+                    _ => "tool --safe keep",
+                };
+                make_xml(id, command)
+            }).collect::<String>();
+            let records = decode(xml).unwrap();
+            assert_eq!(records.len(), (last - first + 1) as usize);
+            process_event_batches(
+                &mut store,
+                &mut graph,
+                &mut archive,
+                vec![crate::Collector::ChannelBatch {
+                    channel: CHANNEL.into(),
+                    records: Ok(records),
+                }],
+                &cfg,
+                &mut failures,
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+            assert_eq!(store.checkpoint(CHANNEL), last);
+            drop(store);
+            store = JsonStore::open_with_policy(&cfg.json_path, cfg.privacy_policy()).unwrap();
+            graph = store.process_graph();
+        }
+        assert_eq!(store.stats().raw_count, 502);
+        assert_eq!(store.stats().analyzed_count, 502);
+        let log = fs::read_to_string(cfg.log_dir.join("Sysmon.log")).unwrap();
+        let mut identities = HashSet::new();
+        for line in log.lines() {
+            let row: serde_json::Value = serde_json::from_str(line).unwrap();
+            let n = &row["normalized"];
+            assert!(identities.insert(n["event_id"].as_str().unwrap().to_owned()));
+            assert_eq!(n["windows"]["channel"], CHANNEL);
+            assert_eq!(n["windows"]["event_code"], 1);
+        }
+        assert_eq!(identities.len(), 502);
+        assert!(!log.contains(CANARY));
+        assert!(!fs::read_to_string(&cfg.json_path).unwrap().contains(CANARY));
+        let rejected = decode(format!(
+            "{}{}",
+            make_xml(503, "tool --safe keep"),
+            make_xml(504, "prefix {\"token\":")
+        ));
+        assert!(matches!(rejected, Err(SourceError::PrivacyValidation)));
+        process_event_batches(
+            &mut store,
+            &mut graph,
+            &mut archive,
+            vec![crate::Collector::ChannelBatch {
+                channel: CHANNEL.into(),
+                records: rejected
+                    .map_err(|_| crate::Collector::CollectionFailure::PrivacyValidation),
+            }],
+            &cfg,
+            &mut failures,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(store.checkpoint(CHANNEL), 502);
+        assert_eq!(store.stats().raw_count, 502);
+        assert_eq!(store.health(CHANNEL).reason, "privacy_validation");
+        assert_eq!(
+            fs::read_to_string(cfg.log_dir.join("Sysmon.log")).unwrap(),
+            log
+        );
+    }
+
+    #[test]
     fn r3_eventlog_hold_reprobes_but_snapshot_hold_does_not_skip() {
         let mut failures = ChannelFailures::default();
         let old = Instant::now() - Duration::from_secs(331);
