@@ -13,15 +13,15 @@ const MAX_XML_BYTES: usize = 4 * 1024 * 1024;
 // Recognize a JSON-shaped CLI carrier before interpreting quote escapes. This
 // deliberately excludes PowerShell type/statement prefixes and ordinary paths.
 fn escaped_json_prefix(text: &str) -> bool {
-    text.trim_start_matches(|c: char| {
+    let prefix = text.trim_start_matches(|c: char| {
         c.is_whitespace()
             || matches!(
                 c,
                 '[' | '{' | ',' | '-' | '.' | '0'
                     ..='9' | 't' | 'r' | 'u' | 'e' | 'f' | 'a' | 'l' | 's' | 'n'
             )
-    })
-    .starts_with('\\')
+    });
+    prefix.starts_with('\\') && prefix.trim_start_matches('\\').starts_with('"')
 }
 
 fn decode_cli_json(text: &str) -> Result<(Value, usize), String> {

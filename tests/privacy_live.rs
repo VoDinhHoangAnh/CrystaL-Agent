@@ -271,3 +271,22 @@ fn live_powershell_malformed_carriers_still_closed() {
         assert!(policy.sanitize(&json!({"text":format!("try {{ [Some.Type]::Method() }} catch {{}}; {malformed}")})).is_err());
     }
 }
+
+#[test]
+fn live_cli_non_json_boundaries() {
+    for probe in [
+        r"[\r\n]",
+        r"[\s\S]",
+        r"[0-9\s]",
+        r"[\??\C:\safe]",
+        r"{ \server\share }",
+    ] {
+        let policy = PrivacyPolicy {
+            collect_command_line: true,
+        };
+        let text = format!("tool {probe} --token {CANARY}");
+        let safe = policy.sanitize(&json!({"text":text})).unwrap();
+        assert!(safe["text"].as_str().unwrap().contains(probe));
+        assert!(!safe.to_string().contains(CANARY));
+    }
+}
