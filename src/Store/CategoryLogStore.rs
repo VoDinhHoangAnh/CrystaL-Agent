@@ -183,6 +183,9 @@ pub(super) fn dedupe_key(agent_id: &str, source: &str, source_event_key: &str) -
 }
 
 fn category_for(event: &Normalized) -> &'static str {
+    if event.authentication.is_some() || event.rdp.is_some() {
+        return "Auth";
+    }
     let event_code = event.windows.as_ref().map(|facts| facts.event_code);
     if event_code
         .is_some_and(|code| matches!(code, 4624 | 4625 | 4648 | 4740 | 4768 | 4769 | 4771 | 4776))

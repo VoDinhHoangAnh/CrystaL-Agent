@@ -14,3 +14,8 @@ pub fn event_groups(config: &Config) -> Vec<EventGroup> {
 #[path = "Authentication.rs"]
 mod Authentication;
 pub(crate) use Authentication::map_auth;
+
+#[path = "RdpAnalysis.rs"]
+mod RdpAnalysis;
+pub use RdpAnalysis::analyze_sessions;
+pub(crate) use RdpAnalysis::map_rdp;

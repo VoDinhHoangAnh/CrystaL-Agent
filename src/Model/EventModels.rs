@@ -113,6 +113,8 @@ pub struct Normalized {
     pub windows: Option<WindowsFacts>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub authentication: Option<super::AuthenticationFacts>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rdp: Option<super::RdpFacts>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub secret_indicator: bool,
 }

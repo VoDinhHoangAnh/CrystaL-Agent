@@ -124,6 +124,9 @@ pub struct JsonSnapshot {
     inner: JsonStore,
 }
 impl JsonSnapshot {
+    pub fn rdp_sessions(&self) -> crate::Model::RdpAnalysis {
+        self.inner.rdp_sessions()
+    }
     pub fn open(path: impl AsRef<Path>) -> Result<Self, String> {
         Self::open_with_policy(path, Default::default())
     }
@@ -343,6 +346,11 @@ impl JsonStore {
             .iter()
             .find(|record| raw_record_matches(record, event))
             .is_some_and(|record| record.archive_written)
+    }
+    pub fn rdp_sessions(&self) -> crate::Model::RdpAnalysis {
+        crate::Service::NetworkLogin::analyze_sessions(
+            self.doc.analyzed_events.iter().map(|r| &r.data.normalized),
+        )
     }
     pub fn commit_event(
         &mut self,

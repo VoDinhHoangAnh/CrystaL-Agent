@@ -34,7 +34,8 @@ pub fn provider(channel: &str, id: u32) -> Option<&'static str> {
     match (channel, id) {
         (
             "Security",
-            4624 | 4625 | 4648 | 4688 | 4689 | 4740 | 4768 | 4769 | 4771 | 4776 | 5156,
+            4624 | 4625 | 4648 | 4688 | 4689 | 4740 | 4768 | 4769 | 4771 | 4776 | 4778 | 4779
+            | 5156,
         ) => Some("Microsoft-Windows-Security-Auditing"),
         ("Microsoft-Windows-Sysmon/Operational", 1 | 3 | 5 | 22) => {
             Some("Microsoft-Windows-Sysmon")
@@ -43,6 +44,9 @@ pub fn provider(channel: &str, id: u32) -> Option<&'static str> {
             Some("Microsoft-Windows-TerminalServices-RemoteConnectionManager")
         }
         ("System", 7036 | 7045) => Some("Service Control Manager"),
+        ("Microsoft-Windows-TerminalServices-LocalSessionManager/Operational", 21..=25) => {
+            Some("Microsoft-Windows-TerminalServices-LocalSessionManager")
+        }
         _ => None,
     }
 }

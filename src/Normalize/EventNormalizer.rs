@@ -91,6 +91,16 @@ pub fn normalize(raw: &RawEnvelope, cfg: &Config) -> Result<Normalized, String> 
         }
         map_event(&mut out, &system, &data, event_id);
         crate::Service::NetworkLogin::map_auth(&mut out, &system, &data, event_id);
+        crate::Service::NetworkLogin::map_rdp(&mut out, &system, &data, event_id)?;
+        if let Some(rdp) = out.rdp.as_mut() {
+            rdp.source_generation = protected
+                .payload
+                .as_ref()
+                .and_then(|p| p.get("source_generation"))
+                .and_then(serde_json::Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+        }
     }
     if let Some(payload) = &protected.payload {
         if let Some(value) = payload.get("process") {
@@ -146,7 +156,23 @@ pub(crate) fn parse_event_xml(xml: &str) -> Result<ParsedEvent, Box<dyn std::err
     let mut data = HashMap::new();
     let mut current_name = None;
     loop {
-        match reader.read_event()? {
+        let event = reader.read_event()?;
+        if let Event::Start(e) | Event::Empty(e) = &event
+            && stack == ["Event", "System"]
+            && e.local_name().as_ref() == b"Correlation"
+        {
+            for attr in e.attributes() {
+                let attr = attr?;
+                if attr.key.local_name().as_ref() == b"ActivityID" {
+                    system.insert(
+                        "ActivityID".into(),
+                        attr.decode_and_unescape_value(reader.decoder())?
+                            .into_owned(),
+                    );
+                }
+            }
+        }
+        match event {
             Event::Start(e) => {
                 let tag = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
                 if stack == ["Event", "System"]
@@ -254,6 +280,12 @@ fn append_field(
         && let Some(key) = name
     {
         data.entry(key.clone()).or_default().push_str(text);
+    } else if stack.len() == 4
+        && stack[0] == "Event"
+        && stack[1] == "UserData"
+        && stack[2] == "EventXML"
+    {
+        data.entry(stack[3].clone()).or_default().push_str(text);
     } else if stack.len() == 3
         && stack[0] == "Event"
         && stack[1] == "System"
