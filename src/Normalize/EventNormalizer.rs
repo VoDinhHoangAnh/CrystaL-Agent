@@ -79,7 +79,18 @@ pub fn normalize(raw: &RawEnvelope, cfg: &Config) -> Result<Normalized, String> 
             event_data: event_fields,
         });
         out.event_type = "winevent".into();
+        if system.get("Channel").map(String::as_str) == Some("Security")
+            && system.get("Provider").map(String::as_str)
+                == Some("Microsoft-Windows-Security-Auditing")
+            && matches!(
+                event_id,
+                4624 | 4625 | 4648 | 4740 | 4768 | 4769 | 4771 | 4776
+            )
+        {
+            event_metadata(xml).map_err(|_| "invalid authentication source metadata")?;
+        }
         map_event(&mut out, &system, &data, event_id);
+        crate::Service::NetworkLogin::map_auth(&mut out, &system, &data, event_id);
     }
     if let Some(payload) = &protected.payload {
         if let Some(value) = payload.get("process") {

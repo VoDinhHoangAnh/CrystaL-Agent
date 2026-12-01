@@ -10,3 +10,7 @@ pub fn event_groups(config: &Config) -> Vec<EventGroup> {
         .cloned()
         .collect()
 }
+
+#[path = "Authentication.rs"]
+mod Authentication;
+pub(crate) use Authentication::map_auth;
