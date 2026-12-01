@@ -10,6 +10,97 @@ const INVALID: &str = "privacy: payload could not be sanitized; event not commit
 const LIMIT: usize = 64;
 const MAX_XML_BYTES: usize = 4 * 1024 * 1024;
 
+// Recognize a JSON-shaped CLI carrier before interpreting quote escapes. This
+// deliberately excludes PowerShell type/statement prefixes and ordinary paths.
+fn escaped_json_prefix(text: &str) -> bool {
+    text.trim_start_matches(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '[' | '{' | ',' | '-' | '.' | '0'
+                    ..='9' | 't' | 'r' | 'u' | 'e' | 'f' | 'a' | 'l' | 's' | 'n'
+            )
+    })
+    .starts_with('\\')
+}
+
+fn decode_cli_json(text: &str) -> Result<(Value, usize), String> {
+    let mut decoded = String::new();
+    let mut chars = text.char_indices().peekable();
+    let mut stack = Vec::new();
+    let mut string = false;
+    while let Some((offset, ch)) = chars.next() {
+        if offset > MAX_XML_BYTES || stack.len() > LIMIT {
+            return Err(INVALID.into());
+        }
+        if ch == '\\' {
+            let mut count = 1;
+            while chars.peek().is_some_and(|(_, c)| *c == '\\') {
+                chars.next();
+                count += 1;
+            }
+            if chars.peek().is_some_and(|(_, c)| *c == '"') {
+                if count % 2 == 0 {
+                    return Err(INVALID.into());
+                }
+                chars.next();
+                let json_slashes = count / 2;
+                decoded.push_str(&"\\".repeat(json_slashes));
+                decoded.push('"');
+                if json_slashes % 2 == 0 {
+                    string = !string;
+                }
+            } else {
+                decoded.push_str(&"\\".repeat(count));
+            }
+            continue;
+        }
+        if ch == '"' {
+            return Err(INVALID.into());
+        }
+        decoded.push(ch);
+        if string {
+            continue;
+        }
+        match ch {
+            '{' | '[' => stack.push(ch),
+            '}' | ']' => {
+                if stack.pop() != Some(if ch == '}' { '{' } else { '[' }) {
+                    return Err(INVALID.into());
+                }
+                if stack.is_empty() {
+                    let end = offset + ch.len_utf8();
+                    if text[end..].chars().next().is_some_and(|c| {
+                        !c.is_whitespace() && !matches!(c, '"' | '\'' | ';' | '|' | '&' | ')')
+                    }) {
+                        return Err(INVALID.into());
+                    }
+                    let value: Value = serde_json::from_str(&decoded).map_err(|_| INVALID)?;
+                    return Ok((value, end));
+                }
+            }
+            _ => {}
+        }
+    }
+    Err(INVALID.into())
+}
+
+fn encode_cli_json(text: &str) -> String {
+    let mut result = String::new();
+    let mut slashes = 0;
+    for ch in text.chars() {
+        if ch == '\\' {
+            slashes += 1;
+            continue;
+        }
+        result.push_str(&"\\".repeat(if ch == '"' { 2 * slashes + 1 } else { slashes }));
+        result.push(ch);
+        slashes = 0;
+    }
+    result.push_str(&"\\".repeat(slashes));
+    result
+}
+
 /// Immutable policy captured by each sink. Direct callers default to omitting command lines.
 /// Secret protection is mandatory, independently of PBRA_REDACT_CMDLINE.
 #[derive(Clone, Copy, Debug, Default)]
@@ -77,6 +168,29 @@ impl PrivacyPolicy {
                 }
                 copied = start + stream.byte_offset();
             } else {
+                if escaped_json_prefix(tail) {
+                    let (mut value, length) = decode_cli_json(tail)?;
+                    let prefix = &text[..start];
+                    if let Some(before_quote) = prefix.strip_suffix('"')
+                        && (before_quote.is_empty()
+                            || before_quote.ends_with(|c: char| c.is_whitespace() || c == '='))
+                        && !tail[length..].starts_with('"')
+                    {
+                        return Err(INVALID.into());
+                    }
+                    let original = value.clone();
+                    self.json(&mut value, depth + 1)?;
+                    result.push_str(&redact(&text[copied..start]).0);
+                    if original == value {
+                        result.push_str(&tail[..length]);
+                    } else {
+                        result.push_str(&encode_cli_json(
+                            &serde_json::to_string(&value).map_err(|_| INVALID)?,
+                        ));
+                    }
+                    copied = start + length;
+                    continue;
+                }
                 let body = tail[1..].trim_start();
                 let array_body = body.split(']').next().unwrap_or(body);
                 let scalar_array = array_body.split_once(',').is_some_and(|(first, _)| {
