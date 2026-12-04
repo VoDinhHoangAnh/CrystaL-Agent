@@ -42,6 +42,7 @@ impl Config {
 
     pub fn load() -> Result<Self, Box<dyn Error>> {
         load_dotenv();
+        crate::Service::BruteForce::DetectionConfig::from_env()?;
         let events_file = find_events_file();
         let groups = parse_events(&events_file)?;
         let data_dir = match env::var_os("PBRA_DATA_DIR").filter(|value| !value.is_empty()) {

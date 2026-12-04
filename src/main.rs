@@ -25,6 +25,16 @@ fn entry() -> Result<(), Box<dyn Error>> {
     match command.as_str() {
         "run" => Agent::run(cfg),
         "status" => Agent::status(&cfg),
+        "auth-findings" => {
+            let snapshot =
+                Store::JsonSnapshot::open_with_policy(&cfg.json_path, cfg.privacy_policy())?;
+            let result = Controller::BruteForce::findings(
+                &snapshot,
+                &Service::BruteForce::DetectionConfig::from_env()?,
+            )?;
+            println!("{}", serde_json::to_string_pretty(&result)?);
+            Ok(())
+        }
         "validate-sources" => {
             let statuses = Controller::BruteForce::validate_sources(&cfg)
                 .into_iter()
@@ -70,6 +80,6 @@ fn entry() -> Result<(), Box<dyn Error>> {
 
 fn usage() {
     println!(
-        "crystal-agent Rust commands:\n  run\n  status\n  validate-sources\n  process trace <PID|GUID>\n  install | uninstall | start | stop"
+        "crystal-agent Rust commands:\n  run\n  status\n  auth-findings\n  validate-sources\n  process trace <PID|GUID>\n  install | uninstall | start | stop"
     );
 }

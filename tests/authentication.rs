@@ -42,6 +42,28 @@ fn data(key: &str, value: &str) -> String {
     )
 }
 #[test]
+fn r8_status_and_lockout_template() {
+    let c = cfg(std::path::Path::new("."));
+    for status in [" 0X0 ", " 0x0 "] {
+        let n = Normalize::normalize(&raw(4776, &data("Status", status)), &c).unwrap();
+        assert_eq!(
+            n.authentication.unwrap().outcome,
+            AuthenticationOutcome::Success
+        );
+    }
+    let n = Normalize::normalize(
+        &raw(
+            4740,
+            &(data("TargetDomainName", "CALLER") + &data("TargetSid", "S-1-5-21-1-2-3-1000")),
+        ),
+        &c,
+    )
+    .unwrap();
+    let a = n.authentication.unwrap();
+    assert_eq!(a.target_domain, None);
+    assert_eq!(a.workstation.as_deref(), Some("CALLER"));
+}
+#[test]
 fn r6_supported_ids_and_outcomes() {
     let c = cfg(std::path::Path::new("."));
     for id in [4624, 4625, 4648, 4740, 4768, 4769, 4771, 4776] {

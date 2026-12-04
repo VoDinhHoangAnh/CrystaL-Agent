@@ -1,4 +1,7 @@
 use crate::Config::{Config, EventGroup};
+#[path = "Detection.rs"]
+mod detection;
+pub use detection::*;
 
 const CATEGORY: &str = "bruteforce";
 

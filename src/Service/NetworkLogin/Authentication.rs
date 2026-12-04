@@ -45,10 +45,15 @@ pub(crate) fn map_auth(
     let outcome = match id {
         4624 => Outcome::Success,
         4625 | 4771 => Outcome::Failure,
-        4768 | 4769 | 4776 => match status
-            .as_deref()
-            .and_then(|s| u32::from_str_radix(s.strip_prefix("0x").unwrap_or(s), 16).ok())
-        {
+        4768 | 4769 | 4776 => match status.as_deref().map(str::trim).and_then(|s| {
+            u32::from_str_radix(
+                s.strip_prefix("0x")
+                    .or_else(|| s.strip_prefix("0X"))
+                    .unwrap_or(s),
+                16,
+            )
+            .ok()
+        }) {
             Some(0) => Outcome::Success,
             Some(_) => Outcome::Failure,
             None => Outcome::Unknown,
@@ -69,7 +74,11 @@ pub(crate) fn map_auth(
         subject_domain: field(data, "SubjectDomainName"),
         subject_sid: field(data, "SubjectUserSid"),
         target_account: field(data, "TargetUserName"),
-        target_domain: field(data, "TargetDomainName"),
+        target_domain: if id == 4740 {
+            None
+        } else {
+            field(data, "TargetDomainName")
+        },
         target_sid: field(data, "TargetUserSid").or_else(|| field(data, "TargetSid")),
         logon_type,
         subject_logon_id: field(data, "SubjectLogonId"),
@@ -81,7 +90,14 @@ pub(crate) fn map_auth(
         source_port: field(data, "IpPort").and_then(|s| s.parse().ok()),
         workstation: field(data, "WorkstationName")
             .or_else(|| field(data, "Workstation"))
-            .or_else(|| field(data, "CallerComputerName")),
+            .or_else(|| field(data, "CallerComputerName"))
+            .or_else(|| {
+                if id == 4740 {
+                    field(data, "TargetDomainName")
+                } else {
+                    None
+                }
+            }),
         outcome,
         status,
         substatus: field(data, "SubStatus"),

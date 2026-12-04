@@ -124,6 +124,19 @@ pub struct JsonSnapshot {
     inner: JsonStore,
 }
 impl JsonSnapshot {
+    pub fn authentication_findings(
+        &self,
+        config: &crate::Service::BruteForce::DetectionConfig,
+    ) -> Result<crate::Service::BruteForce::DetectionAnalysis, String> {
+        crate::Service::BruteForce::analyze(
+            self.inner
+                .doc
+                .analyzed_events
+                .iter()
+                .map(|r| &r.data.normalized),
+            config,
+        )
+    }
     pub fn rdp_sessions(&self) -> crate::Model::RdpAnalysis {
         self.inner.rdp_sessions()
     }
