@@ -47,7 +47,14 @@ pub fn collect_event_logs(
         if !eligible(&channel) {
             continue;
         }
-        let records = collect_channel(&channel, &ids, store, agent_id, stop);
+        let records = collect_channel(
+            &channel,
+            &ids,
+            store,
+            agent_id,
+            stop,
+            cfg.queue_size.clamp(1, 500),
+        );
         out.push(ChannelBatch { channel, records });
     }
     out
@@ -59,6 +66,7 @@ fn collect_channel(
     store: &JsonStore,
     agent_id: &str,
     stop: &AtomicBool,
+    batch_limit: usize,
 ) -> Result<Vec<RawEnvelope>, CollectionFailure> {
     use super::source::*;
     let collect = || -> Result<Vec<RawEnvelope>, SourceError> {
@@ -89,7 +97,7 @@ fn collect_channel(
             channel,
             &query_filter(channel, ids, checkpoint)?,
             false,
-            500,
+            batch_limit,
             stop,
         )?;
         let mut previous = checkpoint;
@@ -142,6 +150,17 @@ pub fn collect_snapshots(
         serde_json::from_slice(&output.stdout).map_err(|_| "invalid snapshot JSON")?;
     state.prepare(&value, agent_id, Utc::now(), cfg.collect_command_line)
 }
+fn read_limited(reader: impl Read, limit: usize) -> std::io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    reader.take(limit as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > limit {
+        return Err(std::io::Error::other(
+            "collector output capacity exceeded; batch not acknowledged",
+        ));
+    }
+    Ok(bytes)
+}
+
 pub(crate) fn run_command_interruptible(
     mut command: Command,
     stop: &AtomicBool,
@@ -151,22 +170,16 @@ pub(crate) fn run_command_interruptible(
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|error| format!("start collector command: {error}"))?;
-    let mut stdout = child
+    let stdout = child
         .stdout
         .take()
         .ok_or_else(|| "collector stdout pipe is unavailable".to_owned())?;
-    let mut stderr = child
+    let stderr = child
         .stderr
         .take()
         .ok_or_else(|| "collector stderr pipe is unavailable".to_owned())?;
-    let stdout_reader = thread::spawn(move || {
-        let mut bytes = Vec::new();
-        stdout.read_to_end(&mut bytes).map(|_| bytes)
-    });
-    let stderr_reader = thread::spawn(move || {
-        let mut bytes = Vec::new();
-        stderr.read_to_end(&mut bytes).map(|_| bytes)
-    });
+    let stdout_reader = thread::spawn(move || read_limited(stdout, 64 * 1024 * 1024));
+    let stderr_reader = thread::spawn(move || read_limited(stderr, 1024 * 1024));
     let started = Instant::now();
     let timeout = Duration::from_secs(120);
 
@@ -276,6 +289,20 @@ pub(crate) fn split_events(text: &str) -> Result<Vec<String>, String> {
 #[cfg(test)]
 mod privacy_tests {
     use super::*;
+
+    #[test]
+    fn r9_output_capacity_rejects_whole_batch_without_returning_prefix() {
+        assert_eq!(
+            read_limited(std::io::Cursor::new(b"1234"), 4).unwrap(),
+            b"1234"
+        );
+        assert!(
+            read_limited(std::io::Cursor::new(b"12345"), 4)
+                .unwrap_err()
+                .to_string()
+                .contains("not acknowledged")
+        );
+    }
 
     #[test]
     fn r2_truncated_or_malformed_batch_is_not_silently_skipped() {

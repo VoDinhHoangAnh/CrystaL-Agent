@@ -80,7 +80,7 @@ fn text(value: &Option<String>) -> Option<String> {
     value
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty() && *s != "-")
+        .filter(|s| !s.is_empty() && *s != "-" && !s.contains("[REDACTED]"))
         .map(str::to_owned)
 }
 fn account(a: &Auth) -> Option<String> {
@@ -211,7 +211,7 @@ pub fn analyze<'a>(
         });
     }
     type GroupKey<'a> = (&'a str, &'a String, &'a Option<String>, &'a String, &'a str);
-    type SprayKey<'a> = (&'a str, &'a String, &'a Option<String>, &'a str);
+    type SprayKey<'a> = (&'a str, &'a String, &'a Option<String>, &'a str, bool);
     let mut groups: BTreeMap<GroupKey<'_>, Vec<&Evidence<'_>>> = BTreeMap::new();
     let mut sprays: BTreeMap<SprayKey<'_>, Vec<&Evidence<'_>>> = BTreeMap::new();
     let mut active = BTreeSet::new();
@@ -284,7 +284,15 @@ pub fn analyze<'a>(
         if e.class == "local" || e.ip.is_none() {
             continue;
         }
-        let skey = (e.agent, &e.host, &e.ip, e.class);
+        // SID and name-only representations can be aliases. Counting them in separate
+        // populations avoids inflating distinct-account counts when SID coverage varies.
+        let skey = (
+            e.agent,
+            &e.host,
+            &e.ip,
+            e.class,
+            e.account.starts_with("sid:"),
+        );
         let spray = sprays.entry(skey).or_default();
         spray.retain(|p| {
             (e.auth.timestamp - p.auth.timestamp).num_milliseconds() <= config.spray_seconds * 1000

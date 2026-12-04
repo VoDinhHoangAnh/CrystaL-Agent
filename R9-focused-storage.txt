@@ -1,0 +1,59 @@
+   Compiling crystal-agent v0.1.0 (D:\DACN\Agent\CrystaL-Rust-Codex)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 13.13s
+     Running unittests src\lib.rs (D:\DACN\Agent\BuildCache\CrystaL-Codex\debug\build\crystal-agent/d44f78b9e900e290\out\crystal_agent-d44f78b9e900e290.exe)
+
+running 44 tests
+test Store::ArchiveJournal::tests::legacy_bootstrap_and_interleaved_replay ... ok
+test Store::ArchiveJournal::tests::coordinator_lock_and_scope_exclusion ... ok
+test Store::ArchiveJournal::tests::corrupt_history_and_index_are_not_empty_storage ... ok
+test Store::ArchiveJournal::tests::index_write_failure_does_not_ack_and_reopens_safely ... ok
+test Store::ArchiveJournal::tests::incomplete_preparation_is_bounded_and_preserved ... ok
+test Store::ArchiveJournal::tests::mismatching_partial_append_is_preserved_and_rejected ... ok
+test Store::ArchiveJournal::tests::fallback_and_primary_restoration_share_receipts ... ok
+test Store::ArchiveJournal::tests::denied_primary_write_uses_fallback_and_can_restore ... ok
+test Store::ArchiveJournal::tests::targeted_r5_read_only_legacy_bootstrap ... ok
+test Store::ArchiveJournal::tests::resource_and_free_space_limits_fail_without_ack ... ok
+test Store::ArchiveJournal::tests::targeted_r5_scope_write_failure_can_fallback ... ok
+test Store::CategoryLogStore::tests::r5_category_routing_is_single_and_backward_compatible ... ok
+test Store::ArchiveJournal::tests::replay_restart_and_generation_changes ... ok
+test Store::ArchiveJournal::tests::rotation_and_retention_caps_preserve_old_evidence ... ok
+test Store::ArchiveJournal::tests::targeted_r5_unreadable_history_and_pending_stay_closed ... ok
+test Store::JsonFileStore::r9_recovery::r9_capacity_failure_keeps_durable_checkpoint_and_poisons_writer ... ok
+test Store::JsonFileStore::r9_recovery::r9_crash_child ... ok
+test Store::JsonFileStore::tests::child_writer_probe ... ok
+test Store::CategoryLogStore::tests::archive_lock_prevents_interleaved_writes_and_releases ... ok
+test Store::CategoryLogStore::tests::appending_same_event_twice_writes_one_line ... ok
+test Store::JsonFileStore::tests::commit_timestamp_increases_when_clock_goes_backwards ... ok
+test Store::JsonFileStore::tests::corrupt_state_is_not_replaced_with_empty_storage ... ok
+test Store::ArchiveJournal::tests::interrupted_append_sync_and_ack_recover_without_duplicate_or_secret ... ok
+
+running 1 test
+test Store::JsonFileStore::tests::child_writer_probe ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 91 filtered out; finished in 0.01s
+
+test Store::JsonFileStore::tests::failed_commit_requires_reopen_before_retry ... ok
+test Store::CategoryLogStore::tests::r5_interleaved_replay_does_not_duplicate ... ok
+test Store::JsonFileStore::tests::io_error_is_not_treated_as_missing_state ... ok
+test Store::ArchiveJournal::tests::targeted_r5_restored_full_sparse_segments ... ok
+
+running 1 test
+test Store::JsonFileStore::tests::different_state_names_have_independent_temporary_files ... ok
+test Store::JsonFileStore::tests::cross_process_exclusion_and_exit_release ... ok
+test Store::JsonFileStore::tests::readers_never_recover_delete_or_create_files ... ok
+test Store::JsonFileStore::tests::repeated_archived_snapshot_does_not_add_another_record ... ok
+test Store::JsonFileStore::r9_recovery::r9_private_document_privacy_invariant_and_capacity ... ok
+test Store::JsonFileStore::tests::recovers_newer_valid_temporary_state ... ok
+test Store::JsonFileStore::tests::round3_dynamic_map_context_rejects_before_mutation ... ok
+test Store::JsonFileStore::tests::targeted_r4_trace_merges_creation_and_guid_selectors ... ok
+test Store::JsonFileStore::tests::temporary_only_state_is_recovered_by_writer_only ... ok
+test Store::JsonFileStore::tests::unsupported_schema_is_preserved ... ok
+test Store::JsonFileStore::tests::targeted_r3_idle_heartbeat_and_transitions ... ok
+test Store::JsonFileStore::tests::valid_main_discards_incomplete_or_stale_temporary_state ... ok
+test Store::JsonFileStore::tests::writer_exclusion_and_release_preserve_checkpoint ... ok
+test Store::JsonFileStore::tests::remediation_f05_all_entity_state_is_unchanged_before_validation ... ok
+test Store::JsonFileStore::tests::round3_f09_effective_document_boundaries_are_atomic ... ok
+test Store::JsonFileStore::tests::concurrent_snapshots_preserve_all_committed_events ... ok
+test Store::JsonFileStore::r9_recovery::r9_abrupt_recovery_archive_state_and_findings ... ok
+
+test result: ok. 44 passed; 0 failed; 0 ignored; 0 measured; 48 filtered out; finished in 4.63s

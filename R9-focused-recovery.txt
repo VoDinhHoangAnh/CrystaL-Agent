@@ -1,0 +1,12 @@
+   Compiling crystal-agent v0.1.0 (D:\DACN\Agent\CrystaL-Rust-Codex)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 15.09s
+     Running unittests src\lib.rs (D:\DACN\Agent\BuildCache\CrystaL-Codex\debug\build\crystal-agent/d44f78b9e900e290\out\crystal_agent-d44f78b9e900e290.exe)
+
+running 5 tests
+test Store::JsonFileStore::r9_recovery::r9_crash_child ... ok
+test Collector::WindowsEventCollector::privacy_tests::r9_output_capacity_rejects_whole_batch_without_returning_prefix ... ok
+test Store::JsonFileStore::r9_recovery::r9_capacity_failure_keeps_durable_checkpoint_and_poisons_writer ... ok
+test Store::JsonFileStore::r9_recovery::r9_private_document_privacy_invariant_and_capacity ... ok
+test Store::JsonFileStore::r9_recovery::r9_abrupt_recovery_archive_state_and_findings ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 88 filtered out; finished in 4.00s

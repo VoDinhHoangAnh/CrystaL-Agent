@@ -102,6 +102,46 @@ fn schema_version() -> u32 {
 // here; boundary tests compare these rules to the actual serialized Document.
 const RECORD_DEPTH: usize = 2;
 const EVENT_DEPTH: usize = RECORD_DEPTH + 1;
+// Fail closed before publishing oversized state. Retention remains an operator responsibility.
+const MAX_STATE_BYTES: usize = 256 * 1024 * 1024;
+#[cfg(test)]
+thread_local! {
+    static CRASH_STAGE: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+    static STATE_LIMIT: std::cell::Cell<usize> = const { std::cell::Cell::new(MAX_STATE_BYTES) };
+}
+#[cfg(test)]
+fn crash_at(stage: u8) {
+    if CRASH_STAGE.get() == stage {
+        std::process::exit(91);
+    }
+}
+
+fn serialize_state(doc: &Document, limit: usize) -> Result<Vec<u8>, String> {
+    struct Bounded {
+        data: Vec<u8>,
+        limit: usize,
+    }
+    impl Write for Bounded {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if bytes.len() > self.limit.saturating_sub(self.data.len()) {
+                return Err(std::io::Error::other(
+                    "state capacity reached; commit withheld",
+                ));
+            }
+            self.data.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut output = Bounded {
+        data: Vec::new(),
+        limit,
+    };
+    serde_json::to_writer(&mut output, doc).map_err(|e| e.to_string())?;
+    Ok(output.data)
+}
 
 fn raw_record_matches(record: &RawRecord, event: &RawEnvelope) -> bool {
     record.envelope.event_id == event.event_id
@@ -538,8 +578,11 @@ impl JsonStore {
         }
     }
     fn save_inner(&mut self) -> Result<(), String> {
-        // Also protect legacy fields and non-event mutations before temporary serialization.
-        self.doc = self.privacy.sanitize(&self.doc)?;
+        // Invariant: private Document is sanitized on open (including recovery).
+        // Every insertion validates at its persisted depth: raw/input at EVENT_DEPTH,
+        // health/checkpoints in map context, agents/transitions at RECORD_DEPTH.
+        // Entity/cursor updates only copy validated strings or generated constants.
+        // Retention only removes records. Never re-transform all prior events here.
         // Recovery ordering must survive a wall-clock correction backwards.
         let next = self
             .doc
@@ -552,17 +595,30 @@ impl JsonStore {
             .transpose()?;
         self.doc.updated_at = Some(Utc::now().max(next.unwrap_or(DateTime::<Utc>::MIN_UTC)));
         let tmp = temporary_path(&self.path);
-        let data = serde_json::to_vec_pretty(&self.doc).map_err(|e| e.to_string())?;
+        let limit = MAX_STATE_BYTES;
+        #[cfg(test)]
+        let limit = STATE_LIMIT.get().min(limit);
+        let data = serialize_state(&self.doc, limit)?;
         let mut file = OpenOptions::new()
             .create(true)
             .truncate(true)
             .write(true)
             .open(&tmp)
             .map_err(|e| e.to_string())?;
+        #[cfg(test)]
+        if CRASH_STAGE.get() == 2 {
+            file.write_all(&data[..data.len() / 2]).unwrap();
+            std::process::exit(91);
+        }
         file.write_all(&data).map_err(|e| e.to_string())?;
         file.sync_all().map_err(|e| e.to_string())?;
+        #[cfg(test)]
+        crash_at(3);
         drop(file);
-        replace_file(&tmp, &self.path)
+        replace_file(&tmp, &self.path)?;
+        #[cfg(test)]
+        crash_at(4);
+        Ok(())
     }
 }
 
@@ -573,6 +629,9 @@ fn temporary_path(path: &Path) -> PathBuf {
 }
 
 fn read_document(path: &Path) -> Result<Option<Document>, String> {
+    if fs::metadata(path).is_ok_and(|m| m.len() > MAX_STATE_BYTES as u64) {
+        return Err("state capacity exceeded; evidence preserved".into());
+    }
     let bytes = match fs::read(path) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -587,6 +646,10 @@ fn read_document(path: &Path) -> Result<Option<Document>, String> {
     }
     Ok(doc)
 }
+
+#[cfg(test)]
+#[path = "R9RecoveryTests.rs"]
+mod r9_recovery;
 
 fn is_newer(candidate: &Document, current: &Document) -> bool {
     candidate.updated_at > current.updated_at

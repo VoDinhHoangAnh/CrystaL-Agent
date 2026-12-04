@@ -186,3 +186,24 @@ fn spray_exact_boundary_and_bounded_findings() {
     assert!(result.truncated);
     assert_eq!(result.findings.len(), 256);
 }
+
+#[test]
+fn redacted_accounts_are_ambiguous_not_one_identity() {
+    let events: Vec<_> = (0..5)
+        .map(|i| event(i, i as i64, "token=[REDACTED]"))
+        .collect();
+    assert!(run(&events).findings.is_empty());
+}
+
+#[test]
+fn spray_does_not_count_sid_and_name_aliases_as_distinct_accounts() {
+    let mut events = Vec::new();
+    for i in 0..5 {
+        let name = event(i, i as i64, &format!("user{i}"));
+        let mut sid = event(i + 5, (i + 5) as i64, &format!("user{i}"));
+        sid.authentication.as_mut().unwrap().target_sid =
+            Some(format!("S-1-5-21-1-2-3-{}", 1000 + i));
+        events.extend([name, sid]);
+    }
+    assert!(run(&events).findings.is_empty());
+}

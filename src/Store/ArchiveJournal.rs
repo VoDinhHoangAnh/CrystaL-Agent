@@ -36,6 +36,18 @@ thread_local! { static FAULT: std::cell::Cell<u8> = const { std::cell::Cell::new
 pub(crate) fn inject_failure(stage: u8) {
     FAULT.set(stage);
 }
+#[cfg(test)]
+thread_local! { static CRASH: std::cell::Cell<u8> = const { std::cell::Cell::new(0) }; }
+#[cfg(test)]
+pub(crate) fn inject_crash(stage: u8) {
+    CRASH.set(stage);
+}
+#[cfg(test)]
+fn crash_at(stage: u8) {
+    if CRASH.get() == stage {
+        std::process::exit(91);
+    }
+}
 fn fault(stage: u8) -> bool {
     #[cfg(test)]
     {
@@ -365,21 +377,33 @@ impl ArchiveJournal {
         if tail != line[..tail.len()] {
             return Err("archive tail does not match journal; evidence preserved".into());
         }
+        #[cfg(test)]
+        if CRASH.get() == 1 {
+            file.write_all(&line[tail.len()..tail.len() + (line.len() - tail.len()) / 2])
+                .unwrap();
+            std::process::exit(91);
+        }
         if fault(1) {
             file.write_all(&line[tail.len()..tail.len() + (line.len() - tail.len()) / 2])
                 .map_err(|_| IO_ERROR)?;
             return Err("injected partial append failure".into());
         }
         file.write_all(&line[tail.len()..]).map_err(|_| IO_ERROR)?;
+        #[cfg(test)]
+        crash_at(2);
         if fault(2) {
             return Err("injected sync failure".into());
         }
         file.sync_all().map_err(|_| IO_ERROR)?;
+        #[cfg(test)]
+        crash_at(3);
         if fault(3) {
             return Err("injected acknowledgement failure".into());
         }
         index.keys.insert(pending.key);
         save_index(&self.directory.join("index.json"), index)?;
+        #[cfg(test)]
+        crash_at(4);
         if fault(4) {
             return Err("injected post-ack interruption".into());
         }
