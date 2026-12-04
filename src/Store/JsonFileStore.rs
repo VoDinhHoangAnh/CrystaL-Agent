@@ -259,8 +259,10 @@ impl JsonStore {
             let mut recovery_name = path.as_os_str().to_os_string();
             recovery_name.push(".privacy.tmp");
             let recovery = PathBuf::from(recovery_name);
-            let data = serde_json::to_vec_pretty(&doc)
-                .map_err(|_| "privacy: recovery serialization failed")?;
+            let limit = MAX_STATE_BYTES;
+            #[cfg(test)]
+            let limit = STATE_LIMIT.get().min(limit);
+            let data = serialize_state(&doc, limit)?;
             let mut file = OpenOptions::new()
                 .create(true)
                 .truncate(true)

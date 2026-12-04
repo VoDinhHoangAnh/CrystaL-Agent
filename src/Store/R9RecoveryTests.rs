@@ -87,6 +87,59 @@ fn r9_capacity_failure_keeps_durable_checkpoint_and_poisons_writer() {
     fs::remove_dir_all(root).unwrap();
 }
 
+#[test]
+fn f03_compact_recovery_capacity_boundary_preserves_evidence_and_reopens() {
+    let root = std::env::temp_dir().join(format!("crystal-f03-{}", Uuid::new_v4()));
+    let path = root.join("state.json");
+    let mut store = JsonStore::open(&path).unwrap();
+    store.save_checkpoint("Security", 1).unwrap();
+    drop(store);
+    let original = fs::read(&path).unwrap();
+    let mut newer: Document = serde_json::from_slice(&original).unwrap();
+    newer.updated_at = Some(Utc::now() + chrono::Duration::seconds(1));
+    newer.checkpoints.get_mut("Security").unwrap().record_id = 2;
+    for i in 1..17 {
+        newer
+            .analyzed_events
+            .push(AnalyzedRecord { data: fixture(i).1 });
+    }
+    let newer = crate::Privacy::PrivacyPolicy::default()
+        .sanitize(&newer)
+        .unwrap();
+    let compact = serialize_state(&newer, MAX_STATE_BYTES).unwrap();
+    assert!(serde_json::to_vec_pretty(&newer).unwrap().len() > compact.len());
+    let temporary = temporary_path(&path);
+    fs::write(&temporary, &compact).unwrap();
+    let mut recovery_name = path.as_os_str().to_os_string();
+    recovery_name.push(".privacy.tmp");
+    STATE_LIMIT.set(compact.len() - 1);
+    let rejected = JsonStore::open(&path);
+    STATE_LIMIT.set(MAX_STATE_BYTES);
+    assert!(rejected.err().unwrap().contains("capacity"));
+    assert_eq!(fs::read(&path).unwrap(), original);
+    assert_eq!(fs::read(&temporary).unwrap(), compact);
+    assert!(!PathBuf::from(recovery_name).exists());
+    // Exact inclusive limit: recovery must use compact serialization, not pretty output.
+    STATE_LIMIT.set(compact.len());
+    let recovered = JsonStore::open(&path);
+    STATE_LIMIT.set(MAX_STATE_BYTES);
+    let recovered = recovered.unwrap();
+    assert_eq!(recovered.checkpoint("Security"), 2);
+    drop(recovered);
+    let bytes = fs::read(&path).unwrap();
+    assert_eq!(bytes.len(), compact.len());
+    assert!(!bytes.contains(&b'\n'));
+    assert!(!String::from_utf8_lossy(&bytes).contains("R9_CRASH_CANARY"));
+    assert!(!temporary.exists());
+    let reader = JsonSnapshot::open(&path).unwrap();
+    assert_eq!(reader.inner.checkpoint("Security"), 2);
+    drop(reader);
+    let writer = JsonStore::open(&path).unwrap();
+    assert_eq!(writer.checkpoint("Security"), 2);
+    drop(writer);
+    fs::remove_dir_all(root).unwrap();
+}
+
 fn fixture(i: i64) -> (RawEnvelope, PersistInput) {
     let key = format!("Security|{i}");
     let time = DateTime::from_timestamp(1_800_000_000 + i, 0).unwrap();

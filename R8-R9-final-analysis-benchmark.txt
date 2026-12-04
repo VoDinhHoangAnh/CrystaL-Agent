@@ -1,0 +1,11 @@
+   Compiling crystal-agent v0.1.0 (D:\DACN\Agent\CrystaL-Rust-Codex)
+    Finished `release` profile [optimized] target(s) in 1m 23s
+     Running tests\detection.rs (D:\DACN\Agent\BuildCache\CrystaL-Codex\release\build\crystal-agent/b59cb7a315af6569\out\detection-b59cb7a315af6569.exe)
+
+running 1 test
+analysis_benchmark events=4096 milliseconds=30.009000
+analysis_benchmark events=16384 milliseconds=91.835400
+analysis_benchmark input_ratio=4 latency_growth_ratio=3.060262
+test f02_analysis_cost_at_maximum_bound ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 13 filtered out; finished in 0.16s
