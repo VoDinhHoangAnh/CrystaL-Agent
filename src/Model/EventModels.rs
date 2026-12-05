@@ -198,6 +198,8 @@ pub struct CollectorHealth {
     pub last_success: Option<DateTime<Utc>>,
     #[serde(default)]
     pub retry_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rejected_record_id: Option<i64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]

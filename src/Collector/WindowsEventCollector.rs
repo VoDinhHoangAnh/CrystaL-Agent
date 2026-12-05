@@ -11,11 +11,12 @@ use std::{
 
 use crate::{Config::Config, Model::RawEnvelope, Store::JsonStore};
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub enum CollectionFailure {
     PrivacyValidation,
     Collection,
     Source(super::source::SourceError),
+    RejectedPrefix(Vec<RawEnvelope>, super::source::SourceError),
 }
 
 pub struct ChannelBatch {
@@ -69,7 +70,7 @@ fn collect_channel(
     batch_limit: usize,
 ) -> Result<Vec<RawEnvelope>, CollectionFailure> {
     use super::source::*;
-    let collect = || -> Result<Vec<RawEnvelope>, SourceError> {
+    let collect = || -> Result<_, SourceError> {
         let generation = source_generation(channel)?;
         let checkpoint = store.checkpoint(channel);
         if checkpoint > 0 {
@@ -93,7 +94,7 @@ fn collect_channel(
                 &anchor,
             )?;
         }
-        let events = query(
+        let (events, framing_rejection) = query_prefix(
             channel,
             &query_filter(channel, ids, checkpoint)?,
             false,
@@ -102,12 +103,20 @@ fn collect_channel(
         )?;
         let mut previous = checkpoint;
         let mut records = Vec::new();
+        let mut rejection = framing_rejection;
         for xml in events {
-            let raw = envelope(xml, channel, ids, &generation, agent_id)?;
+            let raw = match envelope(xml, channel, ids, &generation, agent_id) {
+                Ok(raw) => raw,
+                Err(error) => {
+                    rejection = Some(error);
+                    break;
+                }
+            };
             let (_, record, _) = crate::Normalize::event_metadata(raw.xml.as_deref().unwrap())
                 .map_err(|_| SourceError::InvalidTime)?;
             if record <= previous {
-                return Err(SourceError::InvalidIdentity);
+                rejection = Some(SourceError::InvalidIdentity);
+                break;
             }
             previous = record;
             records.push(raw);
@@ -115,12 +124,16 @@ fn collect_channel(
         if source_generation(channel)? != generation {
             return Err(SourceError::Reset);
         }
-        Ok(records)
+        Ok((records, rejection))
     };
-    collect().map_err(|error| match error {
+    let (records, rejection) = collect().map_err(|error| match error {
         SourceError::PrivacyValidation => CollectionFailure::PrivacyValidation,
         error => CollectionFailure::Source(error),
-    })
+    })?;
+    match rejection {
+        Some(error) => Err(CollectionFailure::RejectedPrefix(records, error)),
+        None => Ok(records),
+    }
 }
 
 pub fn collect_snapshots(
@@ -225,65 +238,76 @@ pub(crate) fn run_command_interruptible(
     })
 }
 
+#[cfg(test)]
 pub(crate) fn split_events(text: &str) -> Result<Vec<String>, String> {
+    let (events, error) = split_event_prefix(text);
+    match error {
+        Some(error) => Err(error),
+        None => Ok(events),
+    }
+}
+
+pub(crate) fn split_event_prefix(text: &str) -> (Vec<String>, Option<String>) {
     use quick_xml::{Reader, events::Event};
     const INVALID: &str = "invalid event XML batch; batch not acknowledged";
     let mut reader = Reader::from_str(text);
     let mut depth = 0usize;
     let mut active = None;
     let mut result = Vec::new();
-    loop {
-        let position = reader.buffer_position() as usize;
-        match reader.read_event().map_err(|_| INVALID)? {
-            Event::Start(e) => {
-                if e.local_name().as_ref() == b"Event" {
-                    if active.is_some() {
+    let validation = (|| -> Result<(), String> {
+        loop {
+            let position = reader.buffer_position() as usize;
+            match reader.read_event().map_err(|_| INVALID)? {
+                Event::Start(e) => {
+                    if e.local_name().as_ref() == b"Event" {
+                        if active.is_some() {
+                            return Err(INVALID.into());
+                        }
+                        active = Some((position, depth));
+                    } else if active.is_none()
+                        && (depth != 0 || e.local_name().as_ref() != b"Events")
+                    {
                         return Err(INVALID.into());
                     }
-                    active = Some((position, depth));
-                } else if active.is_none() && (depth != 0 || e.local_name().as_ref() != b"Events") {
-                    return Err(INVALID.into());
-                }
-                depth += 1;
-                if depth > 64 {
-                    return Err(INVALID.into());
-                }
-            }
-            Event::End(e) => {
-                depth = depth.checked_sub(1).ok_or(INVALID)?;
-                if e.local_name().as_ref() == b"Event" {
-                    let (start, level) = active.take().ok_or(INVALID)?;
-                    if level != depth {
+                    depth += 1;
+                    if depth > 64 {
                         return Err(INVALID.into());
                     }
-                    let xml = &text[start..reader.buffer_position() as usize];
-                    // Validate attributes, entities, DTD policy and all carriers before returning a batch.
-                    crate::Privacy::PrivacyPolicy {
-                        collect_command_line: true,
+                }
+                Event::End(e) => {
+                    depth = depth.checked_sub(1).ok_or(INVALID)?;
+                    if e.local_name().as_ref() == b"Event" {
+                        let (start, level) = active.take().ok_or(INVALID)?;
+                        if level != depth {
+                            return Err(INVALID.into());
+                        }
+                        let xml = &text[start..reader.buffer_position() as usize];
+                        // Framing only. The runtime validates each structural carrier and
+                        // sanitizes telemetry with its actual policy before any sink.
+                        result.push(xml.to_owned());
                     }
-                    .xml(xml, 0)?;
-                    result.push(xml.to_owned());
                 }
-            }
-            Event::Empty(e) if active.is_none() => {
-                if e.local_name().as_ref() != b"Events" || depth != 0 {
-                    return Err(INVALID.into());
+                Event::Empty(e) if active.is_none() => {
+                    if e.local_name().as_ref() != b"Events" || depth != 0 {
+                        return Err(INVALID.into());
+                    }
                 }
-            }
-            Event::Text(e) if active.is_none() => {
-                if !e.xml_content().map_err(|_| INVALID)?.trim().is_empty() {
-                    return Err(INVALID.into());
+                Event::Text(e) if active.is_none() => {
+                    if !e.xml_content().map_err(|_| INVALID)?.trim().is_empty() {
+                        return Err(INVALID.into());
+                    }
                 }
+                Event::DocType(_) => return Err(INVALID.into()),
+                Event::Eof => break,
+                _ => {}
             }
-            Event::DocType(_) => return Err(INVALID.into()),
-            Event::Eof => break,
-            _ => {}
         }
-    }
-    if depth != 0 || active.is_some() {
-        return Err(INVALID.into());
-    }
-    Ok(result)
+        if depth != 0 || active.is_some() {
+            return Err(INVALID.into());
+        }
+        Ok(())
+    })();
+    (result, validation.err())
 }
 
 #[cfg(test)]
@@ -318,5 +342,10 @@ mod privacy_tests {
             assert!(split_events(&format!("{event}{tail}")).is_err());
         }
         assert!(crate::Normalize::event_metadata("<Event/>").is_err());
+        for tail in ["<Event>", "<Event><A></Event>", "<Unexpected/>"] {
+            let (prefix, rejection) = split_event_prefix(&format!("{event}{tail}"));
+            assert_eq!(prefix, vec![event.to_owned()]);
+            assert!(rejection.is_some());
+        }
     }
 }

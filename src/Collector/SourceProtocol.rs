@@ -193,13 +193,27 @@ pub fn query(
     count: usize,
     stop: &AtomicBool,
 ) -> Result<Vec<String>, SourceError> {
+    let (events, rejection) = query_prefix(channel, filter, newest, count, stop)?;
+    match rejection {
+        Some(error) => Err(error),
+        None => Ok(events),
+    }
+}
+
+pub fn query_prefix(
+    channel: &str,
+    filter: &str,
+    newest: bool,
+    count: usize,
+    stop: &AtomicBool,
+) -> Result<(Vec<String>, Option<SourceError>), SourceError> {
     let command = xml_query_command(channel, filter, newest, count);
     let output = super::WindowsEventCollector::run_command_interruptible(command, stop)
         .map_err(|_| SourceError::Query)?;
     if !output.status.success() {
         return Err(classify_error(output.status.code().unwrap_or(1) as u32));
     }
-    decode_xml_output(&output.stdout)
+    decode_xml_prefix(&output.stdout)
 }
 fn xml_query_command(channel: &str, filter: &str, newest: bool, count: usize) -> Command {
     let mut command = Command::new("wevtutil.exe");
@@ -214,7 +228,16 @@ fn xml_query_command(channel: &str, filter: &str, newest: bool, count: usize) ->
     ]);
     command
 }
+#[cfg(test)]
 pub(crate) fn decode_xml_output(bytes: &[u8]) -> Result<Vec<String>, SourceError> {
+    let (events, rejection) = decode_xml_prefix(bytes)?;
+    match rejection {
+        Some(error) => Err(error),
+        None => Ok(events),
+    }
+}
+
+fn decode_xml_prefix(bytes: &[u8]) -> Result<(Vec<String>, Option<SourceError>), SourceError> {
     // /uni:true defines UTF-16LE output. Validate the entire stream before XML
     // splitting so a corrupt suffix cannot deliver a partially decoded batch.
     if !bytes.len().is_multiple_of(2) {
@@ -228,7 +251,8 @@ pub(crate) fn decode_xml_output(bytes: &[u8]) -> Result<Vec<String>, SourceError
         .map(|b| u16::from_le_bytes(*b))
         .collect();
     let text = String::from_utf16(&units).map_err(|_| SourceError::Query)?;
-    super::WindowsEventCollector::split_events(&text).map_err(|_| SourceError::PrivacyValidation)
+    let (events, rejection) = super::WindowsEventCollector::split_event_prefix(&text);
+    Ok((events, rejection.map(|_| SourceError::PrivacyValidation)))
 }
 pub fn metadata_identity(xml: &str) -> Result<String, SourceError> {
     let (system, _) =

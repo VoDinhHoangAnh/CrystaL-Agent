@@ -9,6 +9,7 @@ use serde_json::Value;
 const INVALID: &str = "privacy: payload could not be sanitized; event not committed";
 const LIMIT: usize = 64;
 const MAX_XML_BYTES: usize = 4 * 1024 * 1024;
+const OMITTED_TEXT: &str = "[OMITTED: ambiguous telemetry text]";
 
 // Recognize a JSON-shaped CLI carrier before interpreting quote escapes. This
 // deliberately excludes PowerShell type/statement prefixes and ordinary paths.
@@ -109,6 +110,12 @@ pub struct PrivacyPolicy {
 }
 
 impl PrivacyPolicy {
+    // Text fields have no document contract. Failure to interpret their contents
+    // must erase the complete value, including any unrecognized secret suffix.
+    fn telemetry_text(&self, text: &str, depth: usize) -> String {
+        self.text(text, depth)
+            .unwrap_or_else(|_| OMITTED_TEXT.into())
+    }
     pub fn sanitize<T: Serialize + DeserializeOwned>(&self, input: &T) -> Result<T, String> {
         self.sanitize_at_depth(input, 0)
     }
@@ -296,6 +303,12 @@ impl PrivacyPolicy {
                         self.json(&mut value, depth + 1)?;
                     } else if is_secret_key(&key) {
                         value = Value::String("[REDACTED]".into());
+                    } else if (is_command_line_key(&key)
+                        || named_command && !matches!(canonical_key(&key).as_str(), "name" | "key"))
+                        && value.is_string()
+                    {
+                        value =
+                            Value::String(self.telemetry_text(value.as_str().unwrap(), depth + 1));
                     } else {
                         self.json(&mut value, depth + 1)?;
                     }
@@ -412,7 +425,7 @@ impl PrivacyPolicy {
             } else if !self.collect_command_line && is_command_line_key(key) {
                 *value = "[OMITTED]".into();
             } else {
-                *value = self.text(value, depth + 1)?;
+                *value = self.telemetry_text(value, depth + 1);
             }
         }
         if secret {
@@ -435,6 +448,22 @@ impl PrivacyPolicy {
     }
 
     fn redact_node(&self, node: &mut Node, depth: usize) -> Result<(), String> {
+        // Named EventData fields are textual telemetry. Explicit XML structure
+        // was already parsed strictly; a failed embedded-text interpretation may
+        // omit this field without losing System metadata or the whole event.
+        if node.is_named_field() {
+            let mut candidate = node.clone();
+            if self.redact_node_inner(&mut candidate, depth).is_ok() {
+                *node = candidate;
+            } else {
+                node.parts = vec![Part::Text(OMITTED_TEXT.into())];
+            }
+            return Ok(());
+        }
+        self.redact_node_inner(node, depth)
+    }
+
+    fn redact_node_inner(&self, node: &mut Node, depth: usize) -> Result<(), String> {
         let named = node.is_named_field();
         let container = node.is_container();
         let mut output = vec![];
@@ -566,11 +595,13 @@ fn xml_span_len(text: &str) -> Result<usize, String> {
     }
 }
 
+#[derive(Clone)]
 struct Node {
     name: String,
     attrs: Vec<(String, String)>,
     parts: Vec<Part>,
 }
+#[derive(Clone)]
 enum Part {
     Text(String),
     Node(Node),

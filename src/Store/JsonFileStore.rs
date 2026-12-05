@@ -315,6 +315,7 @@ impl JsonStore {
                         || matches!((current.last_success, health.last_success), (Some(old), Some(new))
                             if new >= old && new - old < chrono::Duration::seconds(60)))
                     && current.retry_at == health.retry_at
+                    && current.rejected_record_id == health.rejected_record_id
                     && current.checkpoint_position == health.checkpoint_position
             })
         {

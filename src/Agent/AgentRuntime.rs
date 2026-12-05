@@ -129,6 +129,10 @@ fn process_records(
             break;
         }
         let source = raw.source.clone();
+        let record_id = raw
+            .source_event_key
+            .rsplit_once('|')
+            .and_then(|(_, id)| id.parse::<i64>().ok());
         let snapshot = raw.snapshot;
         if held.contains(&source) || !failures.eligible(&source) {
             continue;
@@ -139,6 +143,9 @@ fn process_records(
             }
             Err(IngestFailure::PrivacyValidation) => {
                 failures.reject(store, &source, "privacy_validation", true)?;
+                let mut health = store.health(&source);
+                health.rejected_record_id = record_id;
+                store.save_health(health)?;
                 held.insert(source);
             }
             Err(IngestFailure::Archive) => {
@@ -173,7 +180,15 @@ fn process_event_batches(
         if !failures.eligible(&batch.channel) {
             continue;
         }
-        match batch.records {
+        let records = match batch.records {
+            Err(crate::Collector::CollectionFailure::RejectedPrefix(prefix, error)) => {
+                process_records(store, graph, archive, prefix, cfg, failures, stop)?;
+                failures.reject(store, &batch.channel, error.code(), false)?;
+                continue;
+            }
+            records => records,
+        };
+        match records {
             Ok(records) => {
                 let mut health = store.health(&batch.channel);
                 health.events_seen = health.events_seen.saturating_add(records.len() as u64);
@@ -857,32 +872,41 @@ mod privacy_tests {
         assert_eq!(identities.len(), 502);
         assert!(!log.contains(CANARY));
         assert!(!fs::read_to_string(&cfg.json_path).unwrap().contains(CANARY));
-        let rejected = decode(format!(
+        let mut rejected = decode(format!(
             "{}{}",
             make_xml(503, "tool --safe keep"),
             make_xml(504, "prefix {\"token\":")
-        ));
-        assert!(matches!(rejected, Err(SourceError::PrivacyValidation)));
+        ))
+        .unwrap();
+        // Ambiguous command text now has an omission contract. An explicit
+        // malformed structural carrier must still hold at the rejected record.
+        rejected[1].payload = Some(json!("{bad structural carrier"));
         process_event_batches(
             &mut store,
             &mut graph,
             &mut archive,
             vec![crate::Collector::ChannelBatch {
                 channel: CHANNEL.into(),
-                records: rejected
-                    .map_err(|_| crate::Collector::CollectionFailure::PrivacyValidation),
+                records: Ok(rejected),
             }],
             &cfg,
             &mut failures,
             &AtomicBool::new(false),
         )
         .unwrap();
-        assert_eq!(store.checkpoint(CHANNEL), 502);
-        assert_eq!(store.stats().raw_count, 502);
+        assert_eq!(store.checkpoint(CHANNEL), 503);
+        assert_eq!(store.stats().raw_count, 503);
         assert_eq!(store.health(CHANNEL).reason, "privacy_validation");
         assert_eq!(
             fs::read_to_string(cfg.log_dir.join("Sysmon.log")).unwrap(),
-            log
+            format!(
+                "{log}{}\n",
+                fs::read_to_string(cfg.log_dir.join("Sysmon.log"))
+                    .unwrap()
+                    .lines()
+                    .last()
+                    .unwrap()
+            )
         );
     }
 
@@ -967,6 +991,48 @@ mod privacy_tests {
             normalized_retention_days: 30,
             resolved_retention_days: 90,
             track_medium: true,
+        }
+    }
+
+    #[test]
+    fn r10_mixed_batch_prefix_and_checkpoint_boundary() {
+        for collect in [false, true] {
+            let mut cfg = test_config();
+            cfg.collect_command_line = collect;
+            let mut store =
+                JsonStore::open_with_policy(&cfg.json_path, cfg.privacy_policy()).unwrap();
+            let mut archive = FileLogArchive::new(cfg.log_dir.clone(), vec![], 0)
+                .with_privacy_policy(cfg.privacy_policy());
+            let mut graph = ProcessGraph::default();
+            let mut failures = ChannelFailures::default();
+            let mut records: Vec<_> = (1..=502).map(|i| event("Sysmon", i)).collect();
+            records[500].payload = Some(json!("{malformed CANARY_R10"));
+            records.push(event("Security", 9));
+            process_records(
+                &mut store,
+                &mut graph,
+                &mut archive,
+                records,
+                &cfg,
+                &mut failures,
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+            assert_eq!(store.checkpoint("Sysmon"), 500);
+            assert_eq!(store.checkpoint("Security"), 9);
+            assert_eq!(store.health("Sysmon").rejected_record_id, Some(501));
+            assert_eq!(store.stats().raw_count, 501);
+            assert!(
+                !fs::read_to_string(&cfg.json_path)
+                    .unwrap()
+                    .contains("CANARY_R10")
+            );
+            drop(store);
+            let reopened =
+                JsonStore::open_with_policy(&cfg.json_path, cfg.privacy_policy()).unwrap();
+            assert_eq!(reopened.checkpoint("Sysmon"), 500);
+            drop(reopened);
+            fs::remove_dir_all(cfg.data_dir).unwrap();
         }
     }
     #[test]
