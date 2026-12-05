@@ -15,6 +15,8 @@ pub struct FileLogArchive {
     minimum_free_bytes: u64,
     privacy: crate::Privacy::PrivacyPolicy,
     journal: super::ArchiveJournal::ArchiveJournal,
+    session: Option<super::ArchiveJournal::Session>,
+    batching: bool,
 }
 
 #[derive(Serialize)]
@@ -32,6 +34,13 @@ struct LogRecord<'a> {
 }
 
 impl FileLogArchive {
+    pub(crate) fn begin_batch(&mut self) {
+        self.batching = true;
+    }
+    pub(crate) fn finish_batch(&mut self) {
+        self.session = None;
+        self.batching = false;
+    }
     pub fn new(primary_dir: PathBuf, fallback_dirs: Vec<PathBuf>, minimum_free_bytes: u64) -> Self {
         let absolute = std::path::absolute(&primary_dir).unwrap_or_else(|_| primary_dir.clone());
         let control = if primary_dir.is_file() {
@@ -58,6 +67,8 @@ impl FileLogArchive {
             fallback_dirs,
             minimum_free_bytes,
             privacy: Default::default(),
+            session: None,
+            batching: false,
         }
     }
 
@@ -145,12 +156,22 @@ impl LogArchive for FileLogArchive {
             .into_iter()
             .map(|p| std::path::absolute(p).map_err(|_| "invalid archive path"))
             .collect::<Result<Vec<_>, _>>()?;
-        self.journal.append(
+        if !self.batching {
+            return self.journal.append(
+                &destinations,
+                category,
+                &line,
+                self.minimum_free_bytes,
+                self.privacy,
+            );
+        }
+        self.journal.append_cached(
             &destinations,
             category,
             &line,
             self.minimum_free_bytes,
             self.privacy,
+            &mut self.session,
         )
     }
 }

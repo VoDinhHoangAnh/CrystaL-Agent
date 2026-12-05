@@ -94,6 +94,14 @@ struct Index {
     #[serde(default)]
     files: BTreeSet<String>,
 }
+// A runtime turn holds the existing scope lock while reusing its validated
+// index. Every acknowledgement still persists the index separately.
+pub(crate) struct Session {
+    _scope: File,
+    fingerprint: String,
+    destinations: Vec<PathBuf>,
+    index: Index,
+}
 #[derive(Serialize, Deserialize)]
 struct Pending {
     version: u32,
@@ -159,16 +167,27 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
         .open(&temp)
         .map_err(|_| IO_ERROR)?;
     file.write_all(bytes).map_err(|_| IO_ERROR)?;
+    #[cfg(test)]
+    super::runtime_metrics::update(|m| match path.file_name().and_then(|s| s.to_str()) {
+        Some("index.json") => m.index_bytes += bytes.len() as u64,
+        Some("append.pending") => m.journal_bytes += bytes.len() as u64,
+        _ => m.metadata_bytes += bytes.len() as u64,
+    });
     file.sync_all().map_err(|_| IO_ERROR)?;
     drop(file);
     super::JsonFileStore::replace_file(&temp, path).map_err(|_| IO_ERROR.into())
 }
 fn save_index(path: &Path, index: &Index) -> Result<(), String> {
+    #[cfg(test)]
+    let started = std::time::Instant::now();
     let bytes = serde_json::to_vec(index).map_err(|_| "archive index serialization failed")?;
     if bytes.len() as u64 > MAX_INDEX_BYTES {
         return Err("archive index capacity reached".into());
     }
-    atomic_write(path, &bytes)
+    let result = atomic_write(path, &bytes);
+    #[cfg(test)]
+    super::runtime_metrics::update(|m| m.index_ns += started.elapsed().as_nanos());
+    result
 }
 fn key_from_line(line: &[u8]) -> Result<String, String> {
     let value: serde_json::Value =
@@ -390,6 +409,8 @@ impl ArchiveJournal {
         }
         file.write_all(&line[tail.len()..]).map_err(|_| IO_ERROR)?;
         #[cfg(test)]
+        super::runtime_metrics::update(|m| m.archive_bytes += (line.len() - tail.len()) as u64);
+        #[cfg(test)]
         crash_at(2);
         if fault(2) {
             return Err("injected sync failure".into());
@@ -418,6 +439,36 @@ impl ArchiveJournal {
         reserve: u64,
         privacy: PrivacyPolicy,
     ) -> Result<(), String> {
+        self.append_cached(destinations, category, line, reserve, privacy, &mut None)
+    }
+
+    pub(crate) fn append_cached(
+        &self,
+        destinations: &[PathBuf],
+        category: &str,
+        line: &[u8],
+        reserve: u64,
+        privacy: PrivacyPolicy,
+        session: &mut Option<Session>,
+    ) -> Result<(), String> {
+        let result =
+            self.append_with_session(destinations, category, line, reserve, privacy, session);
+        if result.is_err() {
+            // Never reuse an in-memory receipt after failed durable publication.
+            *session = None;
+        }
+        result
+    }
+
+    fn append_with_session(
+        &self,
+        destinations: &[PathBuf],
+        category: &str,
+        line: &[u8],
+        reserve: u64,
+        privacy: PrivacyPolicy,
+        session: &mut Option<Session>,
+    ) -> Result<(), String> {
         if destinations.is_empty()
             || destinations.len() > 16
             || !self.valid_limits()
@@ -433,30 +484,48 @@ impl ArchiveJournal {
             return Err("archive record violates privacy policy".into());
         }
         fs::create_dir_all(&self.directory).map_err(|_| IO_ERROR)?;
-        let _scope = lock(&self.directory.join("writer.lock"))?;
-        let fingerprint =
-            digest(&serde_json::to_vec(destinations).map_err(|_| "invalid archive destinations")?);
-        let index_path = self.directory.join("index.json");
-        let mut index = match read_bounded(&index_path, MAX_INDEX_BYTES)? {
-            Some(bytes) => serde_json::from_slice::<Index>(&bytes)
-                .map_err(|_| "invalid archive index; evidence preserved")?,
-            None => Index {
-                version: 1,
-                ..Default::default()
-            },
-        };
-        if index.version != 1
-            || index.keys.len() > self.limits.records
-            || index.files.len() > 16 * 3 * 128
-            || index.keys.iter().any(|k| uuid::Uuid::parse_str(k).is_err())
+        if session
+            .as_ref()
+            .is_some_and(|s| s.destinations != destinations)
         {
-            return Err("unsupported archive index or capacity".into());
+            return Err("archive destinations changed during batch".into());
         }
-        self.recover(destinations, &fingerprint, &mut index, privacy)?;
+        let index_path = self.directory.join("index.json");
+        if session.is_none() {
+            let scope = lock(&self.directory.join("writer.lock"))?;
+            let fingerprint = digest(
+                &serde_json::to_vec(destinations).map_err(|_| "invalid archive destinations")?,
+            );
+            let index = match read_bounded(&index_path, MAX_INDEX_BYTES)? {
+                Some(bytes) => serde_json::from_slice::<Index>(&bytes)
+                    .map_err(|_| "invalid archive index; evidence preserved")?,
+                None => Index {
+                    version: 1,
+                    ..Default::default()
+                },
+            };
+            if index.version != 1
+                || index.keys.len() > self.limits.records
+                || index.files.len() > 16 * 3 * 128
+                || index.keys.iter().any(|k| uuid::Uuid::parse_str(k).is_err())
+            {
+                return Err("unsupported archive index or capacity".into());
+            }
+            *session = Some(Session {
+                _scope: scope,
+                fingerprint,
+                destinations: destinations.to_vec(),
+                index,
+            });
+        }
+        let Session {
+            index, fingerprint, ..
+        } = session.as_mut().unwrap();
+        self.recover(destinations, fingerprint, index, privacy)?;
         // Discover every available unregistered segment before receipt lookup or
         // rotation. A full/sparse older segment may contain the replayed identity.
-        if self.bootstrap(destinations, &mut index)? {
-            save_index(&index_path, &index)?;
+        if self.bootstrap(destinations, index)? {
+            save_index(&index_path, index)?;
         }
         if index.keys.contains(&key) {
             OpenOptions::new()
@@ -537,7 +606,7 @@ impl ArchiveJournal {
                     scan(&path, self.limits.records, &mut index.keys)?;
                 }
                 index.files.insert(file_identity);
-                save_index(&index_path, &index)?;
+                save_index(&index_path, index)?;
                 if index.keys.contains(&key) {
                     return Ok(());
                 }
@@ -582,7 +651,7 @@ impl ArchiveJournal {
             bytes.extend_from_slice(line);
             atomic_write(&self.directory.join("append.pending"), &bytes)?;
             drop(guard);
-            return self.recover(destinations, &fingerprint, &mut index, privacy);
+            return self.recover(destinations, fingerprint, index, privacy);
         }
         Err("all archive destinations unavailable or at capacity; acknowledgement withheld".into())
     }
@@ -767,6 +836,22 @@ mod tests {
             },
             ..Default::default()
         }
+    }
+    #[test]
+    fn r10_cached_index_keeps_writer_lock_and_discards_failed_receipts() {
+        let root = new_root();
+        let mut first = archive(&root);
+        first.begin_batch();
+        first.append(&input("one")).unwrap();
+        assert!(archive(&root).append(&input("two")).is_err());
+        inject_failure(3);
+        assert!(first.append(&input("two")).is_err());
+        first.append(&input("two")).unwrap();
+        assert_eq!(count(&root), 2);
+        first.finish_batch();
+        archive(&root).append(&input("three")).unwrap();
+        assert_eq!(count(&root), 3);
+        fs::remove_dir_all(root).unwrap();
     }
     fn count(root: &Path) -> usize {
         ["logs", "fallback"]

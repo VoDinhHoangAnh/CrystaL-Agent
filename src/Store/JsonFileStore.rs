@@ -104,6 +104,26 @@ const RECORD_DEPTH: usize = 2;
 const EVENT_DEPTH: usize = RECORD_DEPTH + 1;
 // Fail closed before publishing oversized state. Retention remains an operator responsibility.
 const MAX_STATE_BYTES: usize = 256 * 1024 * 1024;
+pub(crate) const BATCH_COUNT: usize = 64;
+pub(crate) const BATCH_BYTES: usize = 8 * 1024 * 1024;
+pub(crate) const BATCH_LATENCY: std::time::Duration = std::time::Duration::from_secs(5);
+
+struct EventBatch {
+    dirty: bool,
+    count: usize,
+    bytes: usize,
+    started: std::time::Instant,
+}
+impl Default for EventBatch {
+    fn default() -> Self {
+        Self {
+            dirty: false,
+            count: 0,
+            bytes: 0,
+            started: std::time::Instant::now(),
+        }
+    }
+}
 #[cfg(test)]
 thread_local! {
     static CRASH_STAGE: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
@@ -157,6 +177,7 @@ pub struct JsonStore {
     _writer_lock: Option<File>,
     failed: bool,
     privacy: crate::Privacy::PrivacyPolicy,
+    batch: Option<EventBatch>,
 }
 
 /// Immutable committed snapshot; opening it never creates, deletes or repairs files.
@@ -197,6 +218,7 @@ impl JsonSnapshot {
                 _writer_lock: None,
                 failed: false,
                 privacy,
+                batch: None,
             },
         })
     }
@@ -210,6 +232,50 @@ impl RepositoryReader for JsonSnapshot {
     }
 }
 impl JsonStore {
+    // Only the runtime opens this scope. No pending work escapes a collector
+    // turn; all saves (including health) publish together after archive acks.
+    pub(crate) fn begin_event_batch(&mut self) -> Result<(), String> {
+        self.writable()?;
+        if self.batch.is_some() {
+            return Err("nested state batch".into());
+        }
+        self.batch = Some(EventBatch::default());
+        Ok(())
+    }
+    pub(crate) fn flush_event_batch(&mut self) -> Result<(), String> {
+        self.writable()?;
+        #[cfg(test)]
+        if let Some(batch) = &self.batch {
+            super::runtime_metrics::update(|m| {
+                m.max_batch_count = m.max_batch_count.max(batch.count);
+                m.max_batch_bytes = m.max_batch_bytes.max(batch.bytes);
+            });
+        }
+        if self.batch.as_ref().is_some_and(|batch| batch.dirty) {
+            if let Err(error) = self.save_inner() {
+                self.failed = true;
+                return Err(error);
+            }
+            #[cfg(test)]
+            if let Some(batch) = &self.batch
+                && batch.count > 0
+            {
+                super::runtime_metrics::update(|m| {
+                    m.batch_ack_ms
+                        .push(batch.started.elapsed().as_secs_f64() * 1000.0)
+                });
+            }
+        }
+        if self.batch.is_some() {
+            self.batch = Some(EventBatch::default());
+        }
+        Ok(())
+    }
+    pub(crate) fn finish_event_batch(&mut self) -> Result<(), String> {
+        self.flush_event_batch()?;
+        self.batch = None;
+        Ok(())
+    }
     pub fn open(path: impl AsRef<Path>) -> Result<Self, String> {
         Self::open_with_policy(path, Default::default())
     }
@@ -283,6 +349,7 @@ impl JsonStore {
             _writer_lock: Some(writer_lock),
             failed: false,
             privacy,
+            batch: None,
         };
         if !store.path.exists() {
             store.save()?;
@@ -290,6 +357,8 @@ impl JsonStore {
         Ok(store)
     }
     pub fn save_health(&mut self, health: CollectorHealth) -> Result<(), String> {
+        #[cfg(test)]
+        let _timer = super::runtime_metrics::HealthTimer::new();
         self.writable()?;
         let health = self.privacy.sanitize_at_depth(&health, RECORD_DEPTH)?;
         // The collector ID is also a map key in Document. Validate that context,
@@ -426,6 +495,39 @@ impl JsonStore {
             return Err(
                 "event checkpoint requires a durable category archive acknowledgement".into(),
             );
+        }
+        if self.batch.is_some() {
+            // Counting writer avoids allocating another serialized event copy.
+            struct Size(usize);
+            impl Write for Size {
+                fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                    self.0 = self.0.saturating_add(bytes.len());
+                    Ok(bytes.len())
+                }
+                fn flush(&mut self) -> std::io::Result<()> {
+                    Ok(())
+                }
+            }
+            let mut size = Size(0);
+            serde_json::to_writer(&mut size, &(&raw, &input))
+                .map_err(|_| "batch size validation failed")?;
+            if self.batch.as_ref().is_some_and(|batch| {
+                batch.count >= BATCH_COUNT
+                    || batch.bytes.saturating_add(size.0) > BATCH_BYTES
+                    || batch.started.elapsed() >= BATCH_LATENCY
+            }) {
+                self.flush_event_batch()?;
+            }
+            if size.0 > BATCH_BYTES {
+                self.failed = true;
+                return Err(
+                    "event exceeds transactional batch byte capacity; source not acknowledged"
+                        .into(),
+                );
+            }
+            let batch = self.batch.as_mut().unwrap();
+            batch.count += 1;
+            batch.bytes += size.0;
         }
         let mut changed = self.insert_raw(raw.clone());
         if archive_written
@@ -567,6 +669,28 @@ impl JsonStore {
     }
     fn save(&mut self) -> Result<(), String> {
         self.writable()?;
+        if self.batch.is_some() {
+            // Batching delays replacement, not an already observable storage
+            // failure. Detect unusable publication carriers before accepting
+            // another archive write. No telemetry is written by this probe.
+            for path in [&self.path, &temporary_path(&self.path)] {
+                match fs::metadata(path) {
+                    Ok(metadata) if metadata.is_file() => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    _ => {
+                        self.failed = true;
+                        return Err(
+                            "state publication carrier unavailable; writer stopped for recovery"
+                                .into(),
+                        );
+                    }
+                }
+            }
+        }
+        if let Some(batch) = &mut self.batch {
+            batch.dirty = true;
+            return Ok(());
+        }
         let result = self.save_inner();
         if result.is_err() {
             self.failed = true;
@@ -601,7 +725,15 @@ impl JsonStore {
         let limit = MAX_STATE_BYTES;
         #[cfg(test)]
         let limit = STATE_LIMIT.get().min(limit);
+        #[cfg(test)]
+        let serialization = std::time::Instant::now();
         let data = serialize_state(&self.doc, limit)?;
+        #[cfg(test)]
+        super::runtime_metrics::update(|m| {
+            m.state_serialization_ns += serialization.elapsed().as_nanos()
+        });
+        #[cfg(test)]
+        let persistence = std::time::Instant::now();
         let mut file = OpenOptions::new()
             .create(true)
             .truncate(true)
@@ -614,11 +746,22 @@ impl JsonStore {
             std::process::exit(91);
         }
         file.write_all(&data).map_err(|e| e.to_string())?;
+        #[cfg(test)]
+        super::runtime_metrics::update(|m| {
+            m.state_bytes += data.len() as u64;
+            m.state_writes += 1;
+        });
         file.sync_all().map_err(|e| e.to_string())?;
         #[cfg(test)]
         crash_at(3);
         drop(file);
         replace_file(&tmp, &self.path)?;
+        #[cfg(test)]
+        super::runtime_metrics::update(|m| {
+            m.state_persistence_ns += persistence.elapsed().as_nanos();
+            m.flush_ms
+                .push(serialization.elapsed().as_secs_f64() * 1000.0);
+        });
         #[cfg(test)]
         crash_at(4);
         Ok(())
@@ -650,6 +793,9 @@ fn read_document(path: &Path) -> Result<Option<Document>, String> {
     Ok(doc)
 }
 
+#[cfg(test)]
+#[path = "R10RuntimeTests.rs"]
+mod r10_runtime;
 #[cfg(test)]
 #[path = "R9RecoveryTests.rs"]
 mod r9_recovery;

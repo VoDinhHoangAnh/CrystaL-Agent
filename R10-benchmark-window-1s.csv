@@ -1,0 +1,3 @@
+mode,events,total_logical_bytes,bytes_per_event,events_per_second,p95_turn_ms,p95_state_commit_ms,max_snapshot_delay_ms,state_bytes,health_state_bytes,index_bytes,archive_bytes,journal_bytes,metadata_bytes,state_serialization_ms,state_persistence_ms,health_ms,index_persistence_ms,state_writes,max_batch_count,max_batch_bytes,baseline_state_lower_bound,reduction_vs_lower_bound_pct,p95_batch_ack_ms
+batch,500,45642395,91284.79,17.10,3945.331,163.958,3915.340,37834515,0,4929894,1394676,1483274,36,2507.023,243.081,522.052,2484.906,31,20,91420,1153051500,96.042,1189.781
+batch,2000,690784133,345392.07,12.85,6410.741,642.407,6392.710,601043997,0,78219144,5582679,5938277,36,41016.201,2881.100,2044.539,14067.995,126,21,95991,18433212000,96.253,1642.109

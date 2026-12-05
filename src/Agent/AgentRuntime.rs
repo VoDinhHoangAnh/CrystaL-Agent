@@ -9,6 +9,9 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+#[cfg(all(test, windows))]
+#[path = "R10RuntimeTests.rs"]
+mod r10_runtime;
 
 #[derive(Debug, PartialEq, Eq)]
 enum IngestFailure {
@@ -17,10 +20,29 @@ enum IngestFailure {
     Storage,
 }
 
+#[cfg(windows)]
+#[derive(Default)]
+struct BacklogWork {
+    channels: HashSet<String>,
+}
+#[cfg(windows)]
+impl BacklogWork {
+    fn observe(&mut self, channel: &str, has_records: bool) {
+        if has_records {
+            self.channels.insert(channel.into());
+        } else {
+            self.channels.remove(channel);
+        }
+    }
+    fn active(&self) -> bool {
+        !self.channels.is_empty()
+    }
+}
+
 #[derive(Default)]
 struct ChannelFailures {
-    // Privacy rejection is latched until restart. Transient I/O gets at most three
-    // attempts, 30 seconds apart; later records in that source cannot leapfrog it.
+    // Event-log holds re-probe without skipping the checkpoint. Snapshot deltas
+    // have no replay contract and remain held after permanent/repeated failures.
     entries: HashMap<String, (u8, Instant)>,
 }
 impl ChannelFailures {
@@ -113,7 +135,25 @@ impl ChannelFailures {
     }
 }
 
+#[cfg(test)]
 fn process_records(
+    store: &mut JsonStore,
+    graph: &mut ProcessGraph,
+    archive: &mut FileLogArchive,
+    records: Vec<RawEnvelope>,
+    cfg: &Config,
+    failures: &mut ChannelFailures,
+    stop: &AtomicBool,
+) -> Result<(), String> {
+    store.begin_event_batch()?;
+    archive.begin_batch();
+    let result = process_records_inner(store, graph, archive, records, cfg, failures, stop);
+    archive.finish_batch();
+    store.finish_event_batch()?;
+    result
+}
+
+fn process_records_inner(
     store: &mut JsonStore,
     graph: &mut ProcessGraph,
     archive: &mut FileLogArchive,
@@ -176,13 +216,18 @@ fn process_event_batches(
     failures: &mut ChannelFailures,
     stop: &AtomicBool,
 ) -> Result<(), String> {
+    store.begin_event_batch()?;
+    archive.begin_batch();
     for batch in batches {
         if !failures.eligible(&batch.channel) {
             continue;
         }
         let records = match batch.records {
             Err(crate::Collector::CollectionFailure::RejectedPrefix(prefix, error)) => {
-                process_records(store, graph, archive, prefix, cfg, failures, stop)?;
+                let mut health = store.health(&batch.channel);
+                health.events_seen = health.events_seen.saturating_add(prefix.len() as u64);
+                store.save_health(health)?;
+                process_records_inner(store, graph, archive, prefix, cfg, failures, stop)?;
                 failures.reject(store, &batch.channel, error.code(), false)?;
                 continue;
             }
@@ -193,7 +238,7 @@ fn process_event_batches(
                 let mut health = store.health(&batch.channel);
                 health.events_seen = health.events_seen.saturating_add(records.len() as u64);
                 store.save_health(health)?;
-                process_records(store, graph, archive, records, cfg, failures, stop)?;
+                process_records_inner(store, graph, archive, records, cfg, failures, stop)?;
                 if !stop.load(Ordering::Relaxed) && failures.eligible(&batch.channel) {
                     failures.recovered(store, &batch.channel)?;
                     let mut health = store.health(&batch.channel);
@@ -227,7 +272,8 @@ fn process_event_batches(
             }
         }
     }
-    Ok(())
+    archive.finish_batch();
+    store.finish_event_batch()
 }
 use uuid::Uuid;
 
@@ -295,8 +341,16 @@ pub fn run_until(cfg: Config, stop: Arc<AtomicBool>) -> Result<(), String> {
             .join(";")
     );
     let mut last_snapshot = std::time::Instant::now() - cfg.snapshot_every;
+    #[cfg(windows)]
+    let mut channel_turn = 0usize;
+    #[cfg(windows)]
+    let mut backlog = BacklogWork::default();
     let mut last_retention = std::time::Instant::now() - Duration::from_secs(86_400);
     while !stop.load(Ordering::Relaxed) {
+        #[cfg(windows)]
+        let mut more_work;
+        #[cfg(not(windows))]
+        let more_work = false;
         if last_retention.elapsed() >= Duration::from_secs(86_400) {
             store.retain(
                 cfg.raw_retention_days,
@@ -307,10 +361,20 @@ pub fn run_until(cfg: Config, stop: Arc<AtomicBool>) -> Result<(), String> {
         }
         #[cfg(windows)]
         {
-            let batches =
-                crate::Collector::collect_event_logs(&cfg, &store, &agent_id, &stop, |channel| {
-                    failures.eligible(channel)
-                });
+            let batches = crate::Collector::collect_event_logs(
+                &cfg,
+                &store,
+                &agent_id,
+                &stop,
+                &mut channel_turn,
+                |channel| failures.eligible(channel),
+            );
+            for batch in &batches {
+                backlog.observe(
+                    &batch.channel,
+                    matches!(&batch.records, Ok(records) if !records.is_empty()),
+                );
+            }
             process_event_batches(
                 &mut store,
                 &mut graph,
@@ -320,11 +384,19 @@ pub fn run_until(cfg: Config, stop: Arc<AtomicBool>) -> Result<(), String> {
                 &mut failures,
                 &stop,
             )?;
+            backlog
+                .channels
+                .retain(|channel| failures.eligible(channel));
+            more_work = backlog.active();
             if stop.load(Ordering::Relaxed) {
                 break;
             }
-            if last_snapshot.elapsed() >= cfg.snapshot_every {
-                let fresh = if failures.eligible("snapshot") && snapshots.needs_fresh(&failures) {
+            let snapshot_due = last_snapshot.elapsed() >= cfg.snapshot_every;
+            if snapshot_due || !snapshots.pending.is_empty() {
+                let fresh = if snapshot_due
+                    && failures.eligible("snapshot")
+                    && snapshots.needs_fresh(&failures)
+                {
                     match crate::Collector::collect_snapshots(
                         &cfg,
                         &agent_id,
@@ -348,13 +420,26 @@ pub fn run_until(cfg: Config, stop: Arc<AtomicBool>) -> Result<(), String> {
                     (&cfg, &stop),
                     &mut failures,
                 )?;
-                last_snapshot = Instant::now();
+                if snapshot_due {
+                    last_snapshot += cfg.snapshot_every;
+                    // Keep the cadence when one turn is late; coalesce missed
+                    // periods instead of issuing obsolete catch-up snapshots.
+                    if last_snapshot.elapsed() >= cfg.snapshot_every {
+                        last_snapshot = Instant::now();
+                    }
+                }
+                more_work |= snapshots
+                    .pending
+                    .keys()
+                    .any(|source| failures.eligible(source));
             }
         }
         if stop.load(Ordering::Relaxed) {
             break;
         }
-        thread::sleep(Duration::from_secs(2));
+        if !more_work {
+            thread::sleep(Duration::from_secs(2));
+        }
     }
     Ok(())
 }
@@ -378,6 +463,22 @@ impl SnapshotProgress {
             .any(|source| !self.pending.contains_key(*source) && failures.eligible(source))
     }
     fn tick(
+        &mut self,
+        store: &mut JsonStore,
+        graph: &mut ProcessGraph,
+        archive: &mut FileLogArchive,
+        fresh: Option<crate::Collector::snapshot::SnapshotBatch>,
+        context: (&Config, &AtomicBool),
+        failures: &mut ChannelFailures,
+    ) -> Result<(), String> {
+        store.begin_event_batch()?;
+        archive.begin_batch();
+        let result = self.tick_inner(store, graph, archive, fresh, context, failures);
+        archive.finish_batch();
+        store.finish_event_batch()?;
+        result
+    }
+    fn tick_inner(
         &mut self,
         store: &mut JsonStore,
         graph: &mut ProcessGraph,
@@ -419,8 +520,15 @@ impl SnapshotProgress {
             let Some(pending) = self.pending.get_mut(source) else {
                 continue;
             };
-            while let Some(raw) = pending.records.front() {
+            let turn_started = Instant::now();
+            for _ in 0..crate::Store::BATCH_COUNT {
+                let Some(raw) = pending.records.front() else {
+                    break;
+                };
                 if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                if turn_started.elapsed() >= Duration::from_millis(250) {
                     break;
                 }
                 match ingest(store, graph, archive, raw.clone(), cfg) {
@@ -973,7 +1081,7 @@ mod privacy_tests {
         }
     }
 
-    fn test_config() -> Config {
+    pub(super) fn test_config() -> Config {
         let dir = std::env::temp_dir().join(format!("crystal-r2-isolation-{}", Uuid::new_v4()));
         Config {
             data_dir: dir.clone(),
@@ -1091,7 +1199,7 @@ mod privacy_tests {
             .unwrap();
         assert_eq!(before, fs::read(&cfg.json_path).unwrap());
     }
-    fn event(source: &str, id: i64) -> RawEnvelope {
+    pub(super) fn event(source: &str, id: i64) -> RawEnvelope {
         RawEnvelope {
             event_id: format!("{source}-{id}"),
             agent_id: "test".into(),

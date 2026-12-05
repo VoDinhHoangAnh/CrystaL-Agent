@@ -140,7 +140,7 @@ fn f03_compact_recovery_capacity_boundary_preserves_evidence_and_reopens() {
     fs::remove_dir_all(root).unwrap();
 }
 
-fn fixture(i: i64) -> (RawEnvelope, PersistInput) {
+pub(super) fn fixture(i: i64) -> (RawEnvelope, PersistInput) {
     let key = format!("Security|{i}");
     let time = DateTime::from_timestamp(1_800_000_000 + i, 0).unwrap();
     let raw = RawEnvelope {

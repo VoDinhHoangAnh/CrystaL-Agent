@@ -1,7 +1,7 @@
 use chrono::Utc;
 use serde_json::Value;
 use std::{
-    collections::HashMap,
+    collections::BTreeMap,
     io::Read,
     process::{Command, Output, Stdio},
     sync::atomic::{AtomicBool, Ordering},
@@ -24,14 +24,30 @@ pub struct ChannelBatch {
     pub records: Result<Vec<RawEnvelope>, CollectionFailure>,
 }
 
+fn next_turn(
+    count: usize,
+    turn: &mut usize,
+    mut eligible: impl FnMut(usize) -> bool,
+) -> Option<usize> {
+    for _ in 0..count {
+        let index = *turn % count;
+        *turn = turn.wrapping_add(1);
+        if eligible(index) {
+            return Some(index);
+        }
+    }
+    None
+}
+
 pub fn collect_event_logs(
     cfg: &Config,
     store: &JsonStore,
     agent_id: &str,
     stop: &AtomicBool,
+    turn: &mut usize,
     eligible: impl Fn(&str) -> bool,
 ) -> Vec<ChannelBatch> {
-    let mut channels: HashMap<String, Vec<u32>> = HashMap::new();
+    let mut channels: BTreeMap<String, Vec<u32>> = BTreeMap::new();
     for group in &cfg.event_groups {
         let ids = channels.entry(group.channel.clone()).or_default();
         for id in &group.event_ids {
@@ -41,22 +57,25 @@ pub fn collect_event_logs(
         }
     }
     let mut out = Vec::new();
-    for (channel, ids) in channels {
-        if stop.load(Ordering::Relaxed) {
-            break;
-        }
-        if !eligible(&channel) {
-            continue;
-        }
+    let channels: Vec<_> = channels.into_iter().collect();
+    if let Some(index) = next_turn(channels.len(), turn, |i| {
+        eligible(&channels[i].0) && !stop.load(Ordering::Relaxed)
+    }) {
+        let (channel, ids) = &channels[index];
         let records = collect_channel(
-            &channel,
-            &ids,
+            channel,
+            ids,
             store,
             agent_id,
             stop,
-            cfg.queue_size.clamp(1, 500),
+            cfg.queue_size.clamp(1, crate::Store::BATCH_COUNT),
         );
-        out.push(ChannelBatch { channel, records });
+        out.push(ChannelBatch {
+            channel: channel.clone(),
+            records,
+        });
+        // One source turn, then the runtime services due snapshots before the
+        // next source. Backlog size cannot monopolize the whole channel list.
     }
     out
 }
@@ -313,6 +332,22 @@ pub(crate) fn split_event_prefix(text: &str) -> (Vec<String>, Option<String>) {
 #[cfg(test)]
 mod privacy_tests {
     use super::*;
+
+    #[test]
+    fn r10_channel_turns_are_fair_and_hold_excludes_only_its_source() {
+        let mut turn = 0;
+        assert_eq!(next_turn(0, &mut turn, |_| true), None);
+        for i in 0..1000 {
+            assert_eq!(next_turn(5, &mut turn, |_| true), Some(i % 5));
+        }
+        for i in 0..1000 {
+            assert_eq!(
+                next_turn(5, &mut turn, |j| j != 2),
+                Some([0, 1, 3, 4][i % 4])
+            );
+        }
+        assert_eq!(next_turn(5, &mut turn, |_| false), None);
+    }
 
     #[test]
     fn r9_output_capacity_rejects_whole_batch_without_returning_prefix() {
