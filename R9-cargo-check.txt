@@ -1,2 +1,0 @@
-    Checking crystal-agent v0.1.0 (D:\DACN\Agent\CrystaL-Rust-Codex)
-    Finished `dev` profile [unoptimized + debuginfo] target(s) in 7.44s

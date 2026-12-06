@@ -41,8 +41,11 @@ Thumbs.db
 /docs/
 *.md
 !README.md
-!R2-PRIVACY-AUDIT.md
 
 # Rust build output
 target/
 **/target/
+
+# Temporary phase reports and benchmark outputs at repository root
+/R[0-9]*-*.txt
+/R[0-9]*-*.csv

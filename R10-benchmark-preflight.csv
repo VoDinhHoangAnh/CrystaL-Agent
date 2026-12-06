@@ -1,2 +1,0 @@
-mode,events,total_logical_bytes,bytes_per_event,events_per_second,p95_transaction_ms,p95_state_commit_ms,max_snapshot_delay_ms,state_bytes,health_state_bytes,index_bytes,archive_bytes,journal_bytes,metadata_bytes,state_serialization_ms,state_persistence_ms,health_ms,index_persistence_ms,state_writes,max_batch_count,max_batch_bytes,baseline_state_lower_bound,reduction_vs_lower_bound_pct
-batch,500,45544514,91089.03,16.83,4433.991,175.426,4403.994,37736634,0,4929894,1394676,1483274,36,2660.817,242.166,477.204,2518.052,31,20,91420,576525750,92.100

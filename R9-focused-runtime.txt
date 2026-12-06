@@ -1,8 +1,0 @@
-    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.12s
-     Running unittests src\lib.rs (D:\DACN\Agent\BuildCache\CrystaL-Codex\debug\build\crystal-agent/d44f78b9e900e290\out\crystal_agent-d44f78b9e900e290.exe)
-
-running 2 tests
-test Agent::AgentRuntime::privacy_tests::r5_crash_after_archive_ack_before_state_commit_replays_once ... ok
-test Agent::AgentRuntime::privacy_tests::r5_archive_ack_failure_holds_checkpoint_and_replay_is_single_record ... ok
-
-test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 91 filtered out; finished in 0.15s
