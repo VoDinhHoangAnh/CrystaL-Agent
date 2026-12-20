@@ -4,7 +4,9 @@ pub(crate) use JsonFileStore::BATCH_COUNT;
 pub use JsonFileStore::{JsonSnapshot, JsonStore};
 #[path = "CategoryLogStore.rs"]
 mod CategoryLogStore;
-pub use CategoryLogStore::FileLogArchive;
+pub use CategoryLogStore::{
+    FileLogArchive, ReverseIndexHit, lookup_archived_record, read_suspicious_marks,
+};
 #[path = "ArchiveJournal.rs"]
 mod ArchiveJournal;
 #[cfg(test)]

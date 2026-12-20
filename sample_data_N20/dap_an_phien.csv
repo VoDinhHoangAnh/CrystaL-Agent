@@ -1,0 +1,9 @@
+session_id,ket_qua_ky_vong,ly_do_goi_y,so_phan_ung_ky_vong
+N-TEST-01,binh_thuong,,0
+N-TEST-02,binh_thuong,,0
+N-TEST-03,binh_thuong,,0
+N-TEST-04,binh_thuong,,0
+N-TEST-05,binh_thuong,,0
+D-TEST-DV1,bat_thuong,leo quyền → đọc tệp nhạy cảm → kết nối lạ,1
+D-TEST-DV2,bat_thuong,gắn USB rồi đọc hàng loạt tệp nhạy cảm,1
+D-TEST-DV3,bat_thuong,kết nối lạ rồi mở shell và sudo,1

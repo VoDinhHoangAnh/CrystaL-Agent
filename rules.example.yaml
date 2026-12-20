@@ -1,0 +1,334 @@
+# CrystaL-Agent Behavior Rule Pack (Example Template)
+# Copy this file to rules.yaml (gitignored) to customize local exclusions and thresholds.
+# Weights are baseline heuristics on a 0.0-10.0 scale and should be calibrated with `replay`.
+
+version: '1.0.0'
+
+scoring:
+  window_seconds: 900
+  half_life_seconds: 300.0
+  observed_quality: 1.0
+  inferred_quality: 0.7
+  diversity_min_weight: 1.5
+  diversity_window_seconds: 300
+  diversity_bonus_two: 1.5
+  diversity_bonus_three: 3.0
+  medium_threshold: 4.0
+  high_threshold: 7.0
+  critical_threshold: 9.0
+  dns_cache_ttl_seconds: 1800
+  auth_join_window_seconds: 60
+
+# Session-anchor processes: direct children of these start independent behavior trees
+# so unrelated user apps or Windows services never merge risk scores.
+root_stoppers:
+  - 'explorer.exe'
+  - 'services.exe'
+  - 'svchost.exe'
+  - 'wininit.exe'
+  - 'userinit.exe'
+  - 'winlogon.exe'
+  - 'sihost.exe'
+  - 'taskhostw.exe'
+  - 'runtimebroker.exe'
+  - 'wmiprvse.exe'
+
+# Keep private host/org allowlists in local rules.yaml (never commit them here).
+exclusions:
+  trusted_path_prefixes:
+    - 'c:\windows\system32\'
+    - 'c:\windows\syswow64\'
+    - 'c:\program files\'
+    - 'c:\program files (x86)\'
+  trusted_image_names: []
+  trusted_remote_ips: []
+  ignored_ports: [53, 80, 443]
+
+rules:
+  # --- Weak context tags (never alert alone; combine via tree scoring) ---
+  - id: 'CTX-ZONE-C'
+    version: '1.0'
+    group: PRC
+    mode: context_tag
+    mitre: 'T1204'
+    points: 1.5
+    requires_cmdline: false
+    tag: 'zone_c'
+    summary: 'Process executed from a user-writable drop path'
+    params:
+      paths:
+        - '\users\public\'
+        - '\windows\temp\'
+        - '\appdata\local\temp\'
+        - '\downloads\'
+        - '\perflogs\'
+
+  - id: 'CTX-HIDDEN'
+    version: '1.0'
+    group: PRC
+    mode: context_tag
+    mitre: 'T1564.003'
+    points: 1.0
+    requires_cmdline: true
+    tag: 'hidden_window'
+    summary: 'PowerShell requested a hidden execution window'
+    params:
+      names: ['powershell.exe', 'pwsh.exe']
+      patterns:
+        - '(?i)(?:^|\s)-w(?:indowstyle)?\s+(?:h|hid|hidden)(?:\s|$)'
+
+  - id: 'CTX-FIRST-SEEN'
+    version: '1.0'
+    group: PRC
+    mode: context_tag
+    mitre: 'T1204'
+    points: 1.0
+    requires_cmdline: false
+    tag: 'first_seen_hash'
+    summary: 'Executable SHA-256 hash observed for the first time outside trusted install paths'
+
+  - id: 'CTX-UNCOMMON-PORT'
+    version: '1.0'
+    group: NET
+    mode: context_tag
+    mitre: 'T1571'
+    points: 1.5
+    requires_cmdline: false
+    tag: 'uncommon_port'
+    summary: 'Outbound connection to a commonly abused non-standard port'
+    params:
+      ports: [4444, 1337, 5555, 6666, 31337]
+
+  - id: 'NET-01'
+    version: '1.0'
+    group: NET
+    mode: context_tag
+    mitre: 'T1071'
+    points: 1.5
+    requires_cmdline: false
+    tag: 'direct_ip'
+    summary: 'Outbound connection to a public non-web IP without prior host DNS resolution'
+    params:
+      excluded_ports: [53, 80, 443]
+
+  # --- Strong single-event & stateful alerts ---
+  - id: 'NET-02'
+    version: '1.0'
+    group: NET
+    mode: alert
+    mitre: 'T1046'
+    points: 6.0
+    requires_cmdline: false
+    tag: 'lan_scan'
+    summary: 'Process connected to multiple internal hosts on administrative ports in a short window'
+    params:
+      threshold_count: 5
+      window_seconds: 60
+      ports: [22, 135, 445, 3389, 5985]
+
+  - id: 'PRC-01'
+    version: '1.0'
+    group: PRC
+    mode: alert
+    mitre: 'T1036.005'
+    points: 6.5
+    requires_cmdline: false
+    tag: 'masquerading_path'
+    summary: 'Windows system binary executed outside standard OS directories'
+    params:
+      names: ['svchost.exe', 'lsass.exe', 'services.exe', 'csrss.exe', 'smss.exe', 'wininit.exe', 'taskhostw.exe', 'explorer.exe']
+      allowed_prefixes:
+        - 'c:\windows\system32\'
+        - 'c:\windows\syswow64\'
+      excluded_prefixes:
+        - 'c:\windows\winsxs\'
+        - 'c:\windows\servicing\'
+
+  - id: 'PRC-02'
+    version: '1.0'
+    group: PRC
+    mode: alert
+    mitre: 'T1036'
+    points: 6.0
+    requires_cmdline: false
+    tag: 'masquerading_parent'
+    summary: 'Core Windows system process created by an unexpected parent process'
+    params:
+      names: ['svchost.exe', 'lsass.exe', 'services.exe', 'taskhostw.exe']
+
+  - id: 'PRC-03'
+    version: '1.0'
+    group: PRC
+    mode: alert
+    mitre: 'T1036.003'
+    points: 6.5
+    requires_cmdline: false
+    tag: 'renamed_tool'
+    summary: 'Sensitive Windows binary executed under a renamed filename (OriginalFileName mismatch)'
+    params:
+      names: ['powershell.exe', 'pwsh.exe', 'cmd.exe', 'certutil.exe', 'mshta.exe', 'rundll32.exe', 'regsvr32.exe', 'wmic.exe', 'schtasks.exe', 'sc.exe', 'bitsadmin.exe']
+
+  - id: 'PRC-04'
+    version: '1.0'
+    group: PRC
+    mode: alert
+    mitre: 'T1204.002'
+    points: 6.0
+    requires_cmdline: false
+    tag: 'office_spawn_shell'
+    summary: 'Office or PDF application spawned a shell or script interpreter'
+    params:
+      parents: ['winword.exe', 'excel.exe', 'powerpnt.exe', 'outlook.exe', 'msaccess.exe', 'acrobat.exe', 'acrord32.exe']
+      children: ['powershell.exe', 'pwsh.exe', 'cmd.exe', 'wscript.exe', 'cscript.exe', 'mshta.exe', 'rundll32.exe', 'regsvr32.exe', 'certutil.exe', 'bitsadmin.exe']
+
+  - id: 'PRC-05'
+    version: '1.0'
+    group: PRC
+    mode: alert
+    mitre: 'T1189'
+    points: 5.0
+    requires_cmdline: false
+    tag: 'browser_spawn_script'
+    summary: 'Web browser spawned a script or download utility'
+    params:
+      parents: ['chrome.exe', 'msedge.exe', 'firefox.exe', 'brave.exe']
+      children: ['powershell.exe', 'pwsh.exe', 'wscript.exe', 'cscript.exe', 'mshta.exe', 'rundll32.exe', 'regsvr32.exe', 'certutil.exe', 'bitsadmin.exe']
+
+  - id: 'PRC-06'
+    version: '1.0'
+    group: PRC
+    mode: alert
+    mitre: 'T1059.001'
+    points: 5.5
+    requires_cmdline: true
+    tag: 'lolbin_exec'
+    summary: 'Suspicious encoded, download, or proxy execution flags observed on a LOLBin'
+    params:
+      names: ['powershell.exe', 'pwsh.exe', 'certutil.exe', 'mshta.exe', 'regsvr32.exe', 'bitsadmin.exe', 'rundll32.exe', 'curl.exe']
+      patterns:
+        - '(?i)(?:^|\s)-(?:e|ec|en|enc|encodedcommand)(?:\s|$)'
+        - '(?i)(?:frombase64string|downloadstring|invoke-expression|\biex\b|\birm\b|\biwr\b)'
+        - '(?i)(?:-urlcache|-decode|scrobj\.dll|/transfer|javascript:|vbscript:|/i:https?://)'
+
+  - id: 'PRC-07'
+    version: '1.0'
+    group: PRC
+    mode: alert
+    mitre: 'T1490'
+    points: 9.0
+    requires_cmdline: true
+    tag: 'defense_evasion'
+    summary: 'Command attempted shadow copy deletion, recovery tampering, or Defender weakening'
+    params:
+      patterns:
+        - '(?i)vssadmin(?:\.exe)?\s+delete\s+shadows'
+        - '(?i)wbadmin(?:\.exe)?\s+delete\s+catalog'
+        - '(?i)bcdedit(?:\.exe)?\s+.*recoveryenabled\s+no'
+        - '(?i)(?:set-mppreference\s+.*-disablerealtimemonitoring|add-mppreference\s+.*-exclusionpath)'
+
+  - id: 'PRC-08'
+    version: '1.0'
+    group: PRC
+    mode: alert
+    mitre: 'T1082'
+    points: 4.5
+    requires_cmdline: false
+    tag: 'discovery_burst'
+    summary: 'Process tree executed multiple distinct host discovery utilities within a short window'
+    params:
+      threshold_count: 3
+      window_seconds: 60
+      names: ['whoami.exe', 'ipconfig.exe', 'net.exe', 'net1.exe', 'nltest.exe', 'systeminfo.exe', 'tasklist.exe', 'arp.exe', 'quser.exe', 'route.exe']
+
+  - id: 'PRC-09'
+    version: '1.0'
+    group: PRC
+    mode: alert
+    mitre: 'T1068'
+    points: 6.5
+    requires_cmdline: false
+    tag: 'zone_c_system'
+    summary: 'Executable in a user-writable directory ran with SYSTEM integrity or account'
+
+  - id: 'SYS-01'
+    version: '1.0'
+    group: SYS
+    mode: alert
+    mitre: 'T1543.003'
+    points: 6.5
+    requires_cmdline: false
+    tag: 'service_or_task_persist'
+    summary: 'New service or scheduled task points to a user-writable path or shell interpreter'
+    params:
+      paths:
+        - '\users\public\'
+        - '\windows\temp\'
+        - '\appdata\local\temp\'
+        - '\downloads\'
+      patterns:
+        - '(?i)(?:cmd(?:\.exe)?\s+/c|powershell(?:\.exe)?|pwsh(?:\.exe)?|mshta(?:\.exe)?|wscript(?:\.exe)?)'
+
+  - id: 'BF-01'
+    version: '1.0'
+    group: BF
+    mode: alert
+    mitre: 'T1110'
+    points: 5.0
+    requires_cmdline: false
+    tag: 'bf_success_session'
+    summary: 'Interactive or network logon succeeded following repeated authentication failures'
+
+  # --- Optional rules ready when Sysmon 8/10/11/13 are enabled in events.yaml ---
+  - id: 'SYS-02'
+    version: '1.0'
+    group: SYS
+    mode: alert
+    mitre: 'T1003.001'
+    points: 9.0
+    requires_cmdline: false
+    tag: 'lsass_access'
+    summary: 'Process requested sensitive memory access to lsass.exe'
+    params:
+      names: ['lsass.exe']
+      granted_access_masks: ['0x1010', '0x1410', '0x1438', '0x143a', '0x1fffff']
+
+  - id: 'SYS-03'
+    version: '1.0'
+    group: SYS
+    mode: alert
+    mitre: 'T1055'
+    points: 7.5
+    requires_cmdline: false
+    tag: 'remote_thread_inject'
+    summary: 'Non-OS process created a remote thread inside a sensitive Windows process'
+    params:
+      names: ['explorer.exe', 'svchost.exe', 'lsass.exe', 'winlogon.exe']
+
+  - id: 'SYS-04'
+    version: '1.0'
+    group: SYS
+    mode: alert
+    mitre: 'T1547.001'
+    points: 6.0
+    requires_cmdline: false
+    tag: 'registry_run_persist'
+    summary: 'Registry autorun or IFEO key modified to point to a writable path or LOLBin'
+    params:
+      registry_keys:
+        - '\currentversion\run'
+        - '\currentversion\runonce'
+        - '\image file execution options\'
+
+  - id: 'SYS-05'
+    version: '1.0'
+    group: SYS
+    mode: alert
+    mitre: 'T1547.001'
+    points: 5.0
+    requires_cmdline: false
+    tag: 'startup_drop'
+    summary: 'Executable or script written to a Windows Startup folder'
+    params:
+      paths:
+        - '\start menu\programs\startup\'
+      extensions: ['.exe', '.dll', '.ps1', '.bat', '.cmd', '.vbs', '.js', '.hta', '.lnk']

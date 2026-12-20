@@ -40,11 +40,32 @@ impl Config {
         }
     }
 
+    pub fn resolve_rules_file(&self) -> Option<PathBuf> {
+        find_rules_file(self.events_file.parent())
+    }
+
+    pub fn load_rule_pack(&self) -> Result<crate::Risk::RulePack, String> {
+        if let Some(explicit) = env::var_os("PBRA_RULES_FILE").filter(|v| !v.is_empty()) {
+            return crate::Risk::RulePack::load(Path::new(&explicit));
+        }
+        if let Some(path) = self.resolve_rules_file() {
+            return crate::Risk::RulePack::load(&path);
+        }
+        crate::Risk::RulePack::embedded_default()
+    }
+
     pub fn load() -> Result<Self, Box<dyn Error>> {
         load_dotenv();
         crate::Service::BruteForce::DetectionConfig::from_env()?;
         let events_file = find_events_file();
-        let groups = parse_events(&events_file)?;
+        let event_groups = parse_events(&events_file)?;
+        if let Some(explicit) = env::var_os("PBRA_RULES_FILE").filter(|v| !v.is_empty()) {
+            crate::Risk::RulePack::load(Path::new(&explicit))?;
+        } else if let Some(path) = find_rules_file(events_file.parent()) {
+            crate::Risk::RulePack::load(&path)?;
+        } else {
+            crate::Risk::RulePack::embedded_default()?;
+        }
         let data_dir = match env::var_os("PBRA_DATA_DIR").filter(|value| !value.is_empty()) {
             Some(path) => PathBuf::from(path),
             None => default_data_dir()?,
@@ -68,7 +89,7 @@ impl Config {
             fallback_log_dirs,
             log_min_free_bytes: env_u64("PBRA_LOG_MIN_FREE_BYTES", 536_870_912),
             events_file,
-            event_groups: groups,
+            event_groups,
             snapshot_every: Duration::from_secs(
                 env_u64("PBRA_SNAPSHOT_SECONDS", 30).clamp(1, 86_400),
             ),
@@ -160,27 +181,55 @@ fn find_events_file() -> PathBuf {
     if let Some(path) = env::var_os("PBRA_EVENTS_FILE").filter(|value| !value.is_empty()) {
         return PathBuf::from(path);
     }
-    let mut paths = Vec::new();
+    let mut dirs = Vec::new();
     if let Ok(exe) = env::current_exe()
         && let Some(parent) = exe.parent()
     {
-        paths.extend(
-            parent
-                .ancestors()
-                .take(8)
-                .map(|dir| dir.join("events.yaml")),
-        );
+        dirs.extend(parent.ancestors().take(8).map(Path::to_path_buf));
     }
-    paths.push(PathBuf::from("events.yaml"));
+    dirs.push(PathBuf::from("."));
     if let Ok(cwd) = env::current_dir() {
-        for parent in cwd.ancestors().take(8) {
-            paths.push(parent.join("events.yaml"));
+        dirs.extend(cwd.ancestors().take(8).map(Path::to_path_buf));
+    }
+    for filename in ["events.yaml", "events.example.yaml"] {
+        for dir in &dirs {
+            let candidate = dir.join(filename);
+            if candidate.is_file() {
+                return candidate;
+            }
         }
     }
-    paths
-        .into_iter()
-        .find(|p| p.is_file())
-        .unwrap_or_else(|| Path::new("events.yaml").to_path_buf())
+    Path::new("events.yaml").to_path_buf()
+}
+
+fn find_rules_file(events_dir: Option<&Path>) -> Option<PathBuf> {
+    if let Some(path) = env::var_os("PBRA_RULES_FILE").filter(|value| !value.is_empty()) {
+        return Some(PathBuf::from(path));
+    }
+    let mut dirs = Vec::new();
+    if let Some(dir) = events_dir
+        && !dir.as_os_str().is_empty()
+    {
+        dirs.push(dir.to_path_buf());
+    }
+    if let Ok(exe) = env::current_exe()
+        && let Some(parent) = exe.parent()
+    {
+        dirs.extend(parent.ancestors().take(8).map(Path::to_path_buf));
+    }
+    dirs.push(PathBuf::from("."));
+    if let Ok(cwd) = env::current_dir() {
+        dirs.extend(cwd.ancestors().take(8).map(Path::to_path_buf));
+    }
+    for filename in ["rules.yaml", "rules.example.yaml"] {
+        for dir in &dirs {
+            let candidate = dir.join(filename);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
 }
 
 fn parse_events(path: &Path) -> Result<Vec<EventGroup>, Box<dyn Error>> {

@@ -1,6 +1,11 @@
 .env
 .env.*
 !.env.example
+rules.yaml
+rules.*.yaml
+rules.yml
+rules.*.yml
+!rules.example.yaml
 pb-data/
 data/
 spool/
@@ -37,10 +42,13 @@ coverage.html
 Thumbs.db
 .DS_Store
 
-# Tài liệu phát triển không đưa lên Git
+# Tài liệu phát triển không đưa lên Git (docs chỉ giữ báo cáo cục bộ)
 /docs/
 *.md
-!README.md
+!/README.md
+!/sample_data_N20/
+!/sample_data_N20/**
+/evidence/
 
 # Rust build output
 target/
@@ -49,3 +57,8 @@ target/
 # Temporary phase reports and benchmark outputs at repository root
 /R[0-9]*-*.txt
 /R[0-9]*-*.csv
+
+!/AegisPulse-Engine/biome.json
+!/AegisPulse-Engine/package.json
+!/AegisPulse-Engine/package-lock.json
+!/AegisPulse-Engine/README.md

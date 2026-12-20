@@ -1,6 +1,20 @@
-use crate::Model::{Normalized, PersistInput};
+use crate::Model::{LineageNode, Normalized, PersistInput};
 use std::collections::HashMap;
 use uuid::Uuid;
+
+#[derive(Clone, Debug, Default)]
+pub struct SlotMetadata {
+    pub instance_id: String,
+    pub parent_id: String,
+    pub pid: i64,
+    pub ppid: i64,
+    pub image_name: Option<String>,
+    pub image_path: Option<String>,
+    pub parent_image: Option<String>,
+    pub sha256: Option<String>,
+    pub logon_id: Option<String>,
+    pub confirmed: bool,
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct Resolution {
@@ -15,6 +29,12 @@ struct Slot {
     id: String,
     host: String,
     pid: i64,
+    ppid: i64,
+    image_name: Option<String>,
+    image_path: Option<String>,
+    parent_image: Option<String>,
+    sha256: Option<String>,
+    logon_id: Option<String>,
     start: chrono::DateTime<chrono::Utc>,
     end: Option<chrono::DateTime<chrono::Utc>>,
     successor: Option<chrono::DateTime<chrono::Utc>>,
@@ -93,11 +113,38 @@ impl ProcessGraph {
         } else {
             stable(&(host, "unanchored", &n.event_id))
         };
+        let proc_meta = n.process.as_ref();
+        let image_path = proc_meta.and_then(|p| p.image_path.clone());
+        let image_name = proc_meta
+            .and_then(|p| p.image_name.clone())
+            .or_else(|| image_path.as_deref().and_then(basename));
+        let parent_image = proc_meta.and_then(|p| p.parent_image.clone());
+        let sha256 = proc_meta.and_then(|p| p.sha256.clone());
+        let logon_id = proc_meta.and_then(|p| p.logon_id.clone());
+
         let is_new = !self.slots.iter().any(|s| s.id == identity);
         if let Some(slot) = self.slots.iter_mut().find(|s| s.id == identity) {
             if confirmed {
                 slot.start = started;
                 slot.confirmed = true;
+            }
+            if ppid > 0 && slot.ppid == 0 {
+                slot.ppid = ppid;
+            }
+            if slot.image_name.is_none() {
+                slot.image_name = image_name;
+            }
+            if slot.image_path.is_none() {
+                slot.image_path = image_path;
+            }
+            if slot.parent_image.is_none() {
+                slot.parent_image = parent_image;
+            }
+            if slot.sha256.is_none() {
+                slot.sha256 = sha256;
+            }
+            if slot.logon_id.is_none() {
+                slot.logon_id = logon_id;
             }
             if matches!(action, "terminate" | "disappeared") {
                 slot.end = Some(at);
@@ -107,6 +154,12 @@ impl ProcessGraph {
                 id: identity.clone(),
                 host: host.clone(),
                 pid,
+                ppid,
+                image_name,
+                image_path,
+                parent_image,
+                sha256,
+                logon_id,
                 start: started,
                 end: matches!(action, "terminate" | "disappeared").then_some(at),
                 successor: None,
@@ -205,6 +258,150 @@ impl ProcessGraph {
             }
         }
     }
+
+    /// Returns metadata for an observed process instance.
+    pub fn slot_metadata(&self, instance_id: &str) -> Option<SlotMetadata> {
+        let slot = self.slots.iter().find(|s| s.id == instance_id)?;
+        Some(SlotMetadata {
+            instance_id: slot.id.clone(),
+            parent_id: self.parents.get(instance_id).cloned().unwrap_or_default(),
+            pid: slot.pid,
+            ppid: slot.ppid,
+            image_name: slot.image_name.clone(),
+            image_path: slot.image_path.clone(),
+            parent_image: slot.parent_image.clone(),
+            sha256: slot.sha256.clone(),
+            logon_id: slot.logon_id.clone(),
+            confirmed: slot.confirmed,
+        })
+    }
+
+    /// Resolves the behavior-tree root for `instance_id`, stopping immediately at
+    /// direct children of session-anchor processes (e.g. `explorer.exe`, `services.exe`)
+    /// so unrelated user applications or services never merge risk scores.
+    pub fn bounded_root_of<F>(&self, instance_id: &str, is_root_stopper: F) -> String
+    where
+        F: Fn(&str) -> bool,
+    {
+        if instance_id.is_empty() {
+            return String::new();
+        }
+        let mut current = instance_id;
+        for _ in 0..64 {
+            let current_slot = self.slots.iter().find(|s| s.id == current);
+            let Some(parent_id) = self.parents.get(current) else {
+                break;
+            };
+            if parent_id.is_empty() || parent_id == current {
+                break;
+            }
+            if let Some(parent_slot) = self.slots.iter().find(|s| s.id == *parent_id) {
+                if parent_slot
+                    .image_name
+                    .as_deref()
+                    .is_some_and(&is_root_stopper)
+                {
+                    break;
+                }
+                current = parent_id.as_str();
+            } else {
+                // Parent started before the agent (e.g. explorer.exe): stop if parent_image
+                // is a root stopper, otherwise stop at the highest observed slot.
+                if current_slot
+                    .and_then(|s| s.parent_image.as_deref())
+                    .and_then(basename)
+                    .as_deref()
+                    .is_some_and(&is_root_stopper)
+                {
+                    break;
+                }
+                break;
+            }
+        }
+        current.to_owned()
+    }
+
+    /// Builds an oldest-to-newest call chain (`lineage`) up to `max_depth` nodes.
+    pub fn lineage_of(&self, instance_id: &str, max_depth: usize) -> Vec<LineageNode> {
+        if instance_id.is_empty() || max_depth == 0 {
+            return Vec::new();
+        }
+        let mut chain = Vec::new();
+        let mut current = instance_id;
+        for _ in 0..max_depth {
+            let Some(slot) = self.slots.iter().find(|s| s.id == current) else {
+                break;
+            };
+            chain.push(LineageNode {
+                pid: slot.pid,
+                ppid: slot.ppid,
+                image_name: slot.image_name.clone(),
+                process_instance_id: slot.id.clone(),
+            });
+            let Some(parent_id) = self.parents.get(current) else {
+                // Include synthetic parent hint if parent predates agent startup.
+                if chain.len() < max_depth
+                    && slot.ppid > 0
+                    && let Some(parent_name) = slot.parent_image.as_deref().and_then(basename)
+                {
+                    chain.push(LineageNode {
+                        pid: slot.ppid,
+                        ppid: 0,
+                        image_name: Some(parent_name),
+                        process_instance_id: String::new(),
+                    });
+                }
+                break;
+            };
+            if parent_id.is_empty() || parent_id == current {
+                break;
+            }
+            if !self.slots.iter().any(|s| s.id == *parent_id) {
+                if chain.len() < max_depth && slot.ppid > 0 {
+                    chain.push(LineageNode {
+                        pid: slot.ppid,
+                        ppid: 0,
+                        image_name: slot.parent_image.as_deref().and_then(basename),
+                        process_instance_id: parent_id.clone(),
+                    });
+                }
+                break;
+            }
+            current = parent_id.as_str();
+        }
+        chain.reverse();
+        chain
+    }
+
+    /// Returns `true` when `instance_id` belongs to the agent process itself or any
+    /// child/descendant spawned by `self_pid` (e.g. `wevtutil.exe`, snapshot scripts).
+    pub fn is_self_or_descendant(&self, instance_id: &str, self_pid: i64) -> bool {
+        if self_pid <= 0 || instance_id.is_empty() {
+            return false;
+        }
+        let mut current = instance_id;
+        for _ in 0..64 {
+            if let Some(slot) = self.slots.iter().find(|s| s.id == current)
+                && (slot.pid == self_pid || slot.ppid == self_pid)
+            {
+                return true;
+            }
+            let Some(parent_id) = self.parents.get(current) else {
+                break;
+            };
+            if parent_id.is_empty() || parent_id == current {
+                break;
+            }
+            current = parent_id.as_str();
+        }
+        false
+    }
+}
+fn basename(path: &str) -> Option<String> {
+    path.rsplit(['\\', '/'])
+        .next()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
 }
 fn valid_guid(value: &str) -> Option<String> {
     Uuid::parse_str(value.trim().trim_matches(['{', '}']))
@@ -432,5 +629,186 @@ mod r4_reproduction {
         assert_ne!(g.observe(&network).instance_id, id);
         network.network.as_mut().unwrap().process_started_at = Some(n.event_time);
         assert_eq!(g.observe(&network).instance_id, id);
+    }
+}
+
+#[cfg(test)]
+mod phase3_graph_tests {
+    use super::*;
+
+    fn proc_event(
+        pid: i64,
+        guid: &str,
+        ppid: i64,
+        parent_guid: &str,
+        image_path: &str,
+        parent_image: Option<&str>,
+        time_ms: i64,
+    ) -> Normalized {
+        Normalized {
+            agent_id: "host".into(),
+            event_id: format!("ev-{pid}-{time_ms}"),
+            event_time: chrono::DateTime::from_timestamp_millis(time_ms).unwrap(),
+            process: Some(crate::Model::ProcessFacts {
+                pid,
+                ppid,
+                process_guid: (!guid.is_empty()).then(|| guid.into()),
+                parent_process_guid: (!parent_guid.is_empty()).then(|| parent_guid.into()),
+                image_path: Some(image_path.into()),
+                parent_image: parent_image.map(str::to_owned),
+                action: Some("create".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn is_stopper(name: &str) -> bool {
+        matches!(
+            name.to_ascii_lowercase().as_str(),
+            "explorer.exe" | "services.exe" | "svchost.exe"
+        )
+    }
+
+    #[test]
+    fn root_boundary_keeps_sibling_apps_under_explorer_separate() {
+        let mut g = ProcessGraph::default();
+        let explorer = g.observe(&proc_event(
+            1200,
+            "11111111-1111-1111-1111-111111111111",
+            980,
+            "",
+            r"C:\Windows\explorer.exe",
+            Some(r"C:\Windows\System32\userinit.exe"),
+            100,
+        ));
+        let app_a = g.observe(&proc_event(
+            4820,
+            "22222222-2222-2222-2222-222222222222",
+            1200,
+            "11111111-1111-1111-1111-111111111111",
+            r"C:\Users\Public\updater.exe",
+            Some(r"C:\Windows\explorer.exe"),
+            200,
+        ));
+        let child_a = g.observe(&proc_event(
+            5104,
+            "33333333-3333-3333-3333-333333333333",
+            4820,
+            "22222222-2222-2222-2222-222222222222",
+            r"C:\Windows\System32\cmd.exe",
+            Some(r"C:\Users\Public\updater.exe"),
+            300,
+        ));
+        let app_b = g.observe(&proc_event(
+            6000,
+            "44444444-4444-4444-4444-444444444444",
+            1200,
+            "11111111-1111-1111-1111-111111111111",
+            r"C:\Program Files\Google\Chrome\chrome.exe",
+            Some(r"C:\Windows\explorer.exe"),
+            400,
+        ));
+
+        assert_eq!(
+            g.bounded_root_of(&child_a.instance_id, is_stopper),
+            app_a.instance_id
+        );
+        assert_eq!(
+            g.bounded_root_of(&app_b.instance_id, is_stopper),
+            app_b.instance_id
+        );
+        assert_ne!(
+            g.bounded_root_of(&child_a.instance_id, is_stopper),
+            g.bounded_root_of(&app_b.instance_id, is_stopper)
+        );
+        assert_ne!(
+            g.bounded_root_of(&app_a.instance_id, is_stopper),
+            explorer.instance_id
+        );
+
+        let lineage = g.lineage_of(&child_a.instance_id, 8);
+        assert_eq!(lineage.len(), 4);
+        assert_eq!(lineage[0].image_name.as_deref(), Some("userinit.exe"));
+        assert_eq!(lineage[0].pid, 980);
+        assert_eq!(lineage[1].image_name.as_deref(), Some("explorer.exe"));
+        assert_eq!(lineage[1].pid, 1200);
+        assert_eq!(lineage[2].image_name.as_deref(), Some("updater.exe"));
+        assert_eq!(lineage[2].pid, 4820);
+        assert_eq!(lineage[2].ppid, 1200);
+        assert_eq!(lineage[3].image_name.as_deref(), Some("cmd.exe"));
+        assert_eq!(lineage[3].pid, 5104);
+        assert_eq!(lineage[3].ppid, 4820);
+    }
+
+    #[test]
+    fn root_boundary_and_lineage_work_when_explorer_started_before_agent() {
+        let mut g = ProcessGraph::default();
+        let app = g.observe(&proc_event(
+            4820,
+            "22222222-2222-2222-2222-222222222222",
+            1200,
+            "11111111-1111-1111-1111-111111111111",
+            r"C:\Users\Public\updater.exe",
+            Some(r"C:\Windows\explorer.exe"),
+            200,
+        ));
+        let child = g.observe(&proc_event(
+            5104,
+            "33333333-3333-3333-3333-333333333333",
+            4820,
+            "22222222-2222-2222-2222-222222222222",
+            r"C:\Windows\System32\cmd.exe",
+            Some(r"C:\Users\Public\updater.exe"),
+            300,
+        ));
+
+        assert_eq!(
+            g.bounded_root_of(&child.instance_id, is_stopper),
+            app.instance_id
+        );
+        let lineage = g.lineage_of(&child.instance_id, 8);
+        assert_eq!(lineage.len(), 3);
+        assert_eq!(lineage[0].image_name.as_deref(), Some("explorer.exe"));
+        assert_eq!(lineage[0].pid, 1200);
+        assert_eq!(lineage[2].image_name.as_deref(), Some("cmd.exe"));
+    }
+
+    #[test]
+    fn self_exclusion_catches_agent_direct_children_and_grandchildren() {
+        let mut g = ProcessGraph::default();
+        let agent_pid = 7777;
+        // Agent itself started before Sysmon collection; first observed child is wevtutil.
+        let wevtutil = g.observe(&proc_event(
+            8001,
+            "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+            agent_pid,
+            "",
+            r"C:\Windows\System32\wevtutil.exe",
+            Some(r"C:\Program Files\CrystaL\crystal-agent.exe"),
+            100,
+        ));
+        let conhost = g.observe(&proc_event(
+            8002,
+            "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
+            8001,
+            "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+            r"C:\Windows\System32\conhost.exe",
+            Some(r"C:\Windows\System32\wevtutil.exe"),
+            120,
+        ));
+        let unrelated = g.observe(&proc_event(
+            9000,
+            "cccccccc-cccc-cccc-cccc-cccccccccccc",
+            1200,
+            "",
+            r"C:\Users\Public\other.exe",
+            Some(r"C:\Windows\explorer.exe"),
+            150,
+        ));
+
+        assert!(g.is_self_or_descendant(&wevtutil.instance_id, agent_pid));
+        assert!(g.is_self_or_descendant(&conhost.instance_id, agent_pid));
+        assert!(!g.is_self_or_descendant(&unrelated.instance_id, agent_pid));
     }
 }

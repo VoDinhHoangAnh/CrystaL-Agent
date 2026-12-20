@@ -15,6 +15,7 @@ pub fn analyze(event: &Normalized, instance_id: &str) -> Assessment {
             severity: severity.into(),
             reason: reason.into(),
             event_ids: vec![event.event_id.clone()],
+            ..Default::default()
         });
     };
     if event.secret_indicator {

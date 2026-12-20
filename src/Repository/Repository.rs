@@ -1,10 +1,28 @@
 use crate::Model::{
-    CollectorHealth, Normalized, PersistInput, ProcessTrace, RawEnvelope, TrackedEntity,
+    CollectorHealth, EventDetail, Normalized, PersistInput, ProcessTrace, RawEnvelope,
+    SuspiciousMark, TrackedEntity,
 };
 use chrono::{DateTime, Utc};
 
 pub trait RepositoryReader {
     fn trace_process(&self, selector: &str) -> Result<ProcessTrace, String>;
+    fn trace_process_with_options(
+        &self,
+        selector: &str,
+        with_raw: bool,
+    ) -> Result<ProcessTrace, String> {
+        let _ = with_raw;
+        self.trace_process(selector)
+    }
+    fn get_event(
+        &self,
+        event_id: &str,
+        with_raw: bool,
+        context_secs: i64,
+    ) -> Result<Option<EventDetail>, String> {
+        let _ = (event_id, with_raw, context_secs);
+        Ok(None)
+    }
     fn stats(&self) -> StoreStats;
 }
 
@@ -17,6 +35,9 @@ pub trait Repository: RepositoryReader {
 /// Nơi lưu bản ghi log đã chuẩn hóa theo từng nhóm, tách khỏi kho trạng thái chung.
 pub trait LogArchive {
     fn append(&mut self, input: &PersistInput) -> Result<(), String>;
+    fn append_suspicious(&mut self, _mark: &SuspiciousMark) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 #[derive(Default)]
