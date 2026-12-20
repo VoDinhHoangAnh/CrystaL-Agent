@@ -295,16 +295,19 @@ impl ArchiveJournal {
                 let entry = entry.map_err(|_| IO_ERROR)?;
                 let name = entry.file_name();
                 let name = name.to_string_lossy();
-                let managed = ["Auth", "Network", "Sysmon"].iter().find_map(|category| {
-                    if name == format!("{category}.log") {
-                        Some((*category, 0))
-                    } else {
-                        name.strip_prefix(&format!("{category}."))
-                            .and_then(|s| s.strip_suffix(".log"))
-                            .and_then(|s| s.parse::<u32>().ok())
-                            .map(|n| (*category, n))
-                    }
-                });
+                let managed =
+                    ["Auth", "Network", "Sysmon", "Suspicious"]
+                        .iter()
+                        .find_map(|category| {
+                            if name == format!("{category}.log") {
+                                Some((*category, 0))
+                            } else {
+                                name.strip_prefix(&format!("{category}."))
+                                    .and_then(|s| s.strip_suffix(".log"))
+                                    .and_then(|s| s.parse::<u32>().ok())
+                                    .map(|n| (*category, n))
+                            }
+                        });
                 let Some((_, segment)) = managed else {
                     continue;
                 };
@@ -353,7 +356,7 @@ impl ArchiveJournal {
         if pending.version != 1
             || pending.destinations != fingerprint
             || pending.destination >= destinations.len()
-            || !["Auth", "Network", "Sysmon"].contains(&pending.category.as_str())
+            || !["Auth", "Network", "Sysmon", "Suspicious"].contains(&pending.category.as_str())
             || pending.segment >= self.limits.segments
             || line.len() as u64 > MAX_LINE
             || !line.ends_with(b"\n")
@@ -429,7 +432,41 @@ impl ArchiveJournal {
             return Err("injected post-ack interruption".into());
         }
         fs::remove_file(pending_path).map_err(|_| IO_ERROR)?;
+        self.record_reverse_index(&value, &pending.category, &path, pending.offset, line.len());
         Ok(())
+    }
+
+    fn record_reverse_index(
+        &self,
+        value: &serde_json::Value,
+        category: &str,
+        path: &Path,
+        offset: u64,
+        len: usize,
+    ) {
+        let id = value
+            .get("event_id")
+            .or_else(|| value.get("mark_id"))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty());
+        let Some(id) = id else {
+            return;
+        };
+        let proc_id = value
+            .get("process_instance_id")
+            .or_else(|| value.get("root_process_instance_id"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let safe_id = id.replace(['\t', '\r', '\n'], " ");
+        let safe_proc = proc_id.replace(['\t', '\r', '\n'], " ");
+        let safe_path = path.to_string_lossy().replace(['\t', '\r', '\n'], " ");
+        let idx_path = self.directory.join("reverse.idx");
+        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(idx_path) {
+            let _ = writeln!(
+                f,
+                "{safe_id}\t{category}\t{safe_path}\t{offset}\t{len}\t{safe_proc}"
+            );
+        }
     }
     pub fn append(
         &self,

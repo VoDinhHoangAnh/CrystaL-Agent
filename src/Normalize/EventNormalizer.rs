@@ -4,7 +4,10 @@ use std::collections::HashMap;
 
 use crate::{
     Config::Config,
-    Model::{NetworkFacts, Normalized, ProcessFacts, RawEnvelope, SCHEMA_VERSION, WindowsFacts},
+    Model::{
+        DnsFacts, NetworkFacts, Normalized, OsOpFacts, ProcessFacts, RawEnvelope, SCHEMA_VERSION,
+        ServiceFacts, WindowsFacts,
+    },
     Privacy,
 };
 
@@ -333,6 +336,9 @@ fn map_event(
                     action: Some("create".into()),
                     sha256: opt(data, "Hashes").and_then(|s| extract_sha(&s)),
                     parent_image: opt(data, "ParentImage"),
+                    original_file_name: opt(data, "OriginalFileName"),
+                    integrity_level: opt(data, "IntegrityLevel"),
+                    logon_id: normalize_logon_id(opt(data, "LogonId")),
                     ..Default::default()
                 });
             }
@@ -379,6 +385,78 @@ fn map_event(
                 out.network = Some(n);
                 out.event_type = "network".into();
             }
+            8 => {
+                out.event_type = "os_op".into();
+                out.process = Some(ProcessFacts {
+                    pid: num(data, "SourceProcessId"),
+                    process_guid: opt(data, "SourceProcessGuid"),
+                    image_path: opt(data, "SourceImage"),
+                    user: opt(data, "SourceUser"),
+                    action: Some("create_remote_thread".into()),
+                    ..Default::default()
+                });
+                out.os_op = Some(OsOpFacts {
+                    kind: "create_remote_thread".into(),
+                    target_image: opt(data, "TargetImage"),
+                    target_pid: parse_opt_num(data, "TargetProcessId"),
+                    target_process_guid: opt(data, "TargetProcessGuid"),
+                    ..Default::default()
+                });
+            }
+            10 => {
+                out.event_type = "os_op".into();
+                out.process = Some(ProcessFacts {
+                    pid: num(data, "SourceProcessId"),
+                    process_guid: opt(data, "SourceProcessGUID")
+                        .or_else(|| opt(data, "SourceProcessGuid")),
+                    image_path: opt(data, "SourceImage"),
+                    user: opt(data, "SourceUser"),
+                    action: Some("process_access".into()),
+                    ..Default::default()
+                });
+                out.os_op = Some(OsOpFacts {
+                    kind: "process_access".into(),
+                    target_image: opt(data, "TargetImage"),
+                    target_pid: parse_opt_num(data, "TargetProcessId"),
+                    target_process_guid: opt(data, "TargetProcessGUID")
+                        .or_else(|| opt(data, "TargetProcessGuid")),
+                    granted_access: opt(data, "GrantedAccess").map(|v| v.to_ascii_lowercase()),
+                    ..Default::default()
+                });
+            }
+            11 => {
+                out.event_type = "os_op".into();
+                out.process = Some(ProcessFacts {
+                    pid: num(data, "ProcessId"),
+                    process_guid: opt(data, "ProcessGuid"),
+                    image_path: opt(data, "Image"),
+                    user: opt(data, "User"),
+                    action: Some("file_create".into()),
+                    ..Default::default()
+                });
+                out.os_op = Some(OsOpFacts {
+                    kind: "file_create".into(),
+                    target_path: opt(data, "TargetFilename"),
+                    ..Default::default()
+                });
+            }
+            12 | 13 => {
+                out.event_type = "os_op".into();
+                out.process = Some(ProcessFacts {
+                    pid: num(data, "ProcessId"),
+                    process_guid: opt(data, "ProcessGuid"),
+                    image_path: opt(data, "Image"),
+                    user: opt(data, "User"),
+                    action: Some("registry_set".into()),
+                    ..Default::default()
+                });
+                out.os_op = Some(OsOpFacts {
+                    kind: "registry_set".into(),
+                    target_path: opt(data, "TargetObject"),
+                    details: opt(data, "Details"),
+                    ..Default::default()
+                });
+            }
             22 => {
                 out.event_type = "network".into();
                 let n = NetworkFacts {
@@ -391,9 +469,15 @@ fn map_event(
                     pid: n.pid,
                     process_guid: n.process_guid.clone(),
                     image_path: opt(data, "Image"),
+                    action: Some("dns_query".into()),
                     ..Default::default()
                 });
                 out.network = Some(n);
+                out.dns = Some(DnsFacts {
+                    query_name: opt(data, "QueryName").map(|q| q.to_ascii_lowercase()),
+                    resolved_ips: extract_dns_ips(get(data, "QueryResults")),
+                    query_status: opt(data, "QueryStatus"),
+                });
             }
             _ => {}
         }
@@ -417,8 +501,14 @@ fn map_event(
                     "ProcessName"
                 },
             ),
+            parent_image: if create {
+                opt(data, "ParentProcessName")
+            } else {
+                None
+            },
             command_line: opt(data, "CommandLine"),
             user: opt(data, "SubjectUserName"),
+            logon_id: normalize_logon_id(opt(data, "SubjectLogonId")),
             started_at: if create {
                 parse_time(get(system, "SystemTime"))
             } else {
@@ -461,6 +551,15 @@ fn map_event(
         };
         orient_network(&mut n);
         out.network = Some(n);
+    } else if (channel == "system" || provider == "service control manager") && id == 7045 {
+        out.event_type = "service".into();
+        out.service = Some(ServiceFacts {
+            service_name: opt(data, "ServiceName"),
+            image_path: opt(data, "ImagePath"),
+            service_type: opt(data, "ServiceType"),
+            start_type: opt(data, "StartType"),
+            account_name: opt(data, "AccountName"),
+        });
     }
 }
 fn get<'a>(m: &'a HashMap<String, String>, k: &str) -> &'a str {
@@ -474,11 +573,66 @@ fn num(m: &HashMap<String, String>, k: &str) -> i64 {
 }
 fn parse_number(s: &str) -> i64 {
     let s = s.trim();
-    if let Some(h) = s.strip_prefix("0x") {
+    if let Some(h) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
         i64::from_str_radix(h, 16).unwrap_or(0)
     } else {
         s.parse().unwrap_or(0)
     }
+}
+fn parse_opt_num(m: &HashMap<String, String>, k: &str) -> Option<i64> {
+    let raw = m.get(k)?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let val = parse_number(raw);
+    (val > 0).then_some(val)
+}
+pub(crate) fn normalize_logon_id(raw: Option<String>) -> Option<String> {
+    let text = raw?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed == "-" {
+        return None;
+    }
+    let hex = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    let value = u64::from_str_radix(hex, 16).ok()?;
+    if value == 0 {
+        return None;
+    }
+    Some(format!("0x{value:x}"))
+}
+fn extract_dns_ips(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for part in raw.split(';') {
+        let token = part.trim();
+        if token.is_empty() || token.to_ascii_lowercase().starts_with("type:") {
+            continue;
+        }
+        let candidate = token
+            .strip_prefix("::ffff:")
+            .or_else(|| token.strip_prefix("::FFFF:"))
+            .unwrap_or(token);
+        let Some(parsed) = parse_address(candidate) else {
+            continue;
+        };
+        let canonical = parsed
+            .parse::<std::net::IpAddr>()
+            .ok()
+            .map(|ip| match ip {
+                std::net::IpAddr::V6(v6) => v6
+                    .to_ipv4_mapped()
+                    .map(|v4| v4.to_string())
+                    .unwrap_or_else(|| v6.to_string()),
+                std::net::IpAddr::V4(v4) => v4.to_string(),
+            })
+            .unwrap_or(parsed);
+        if !out.contains(&canonical) {
+            out.push(canonical);
+        }
+    }
+    out
 }
 fn parse_time(s: &str) -> Option<DateTime<Utc>> {
     DateTime::parse_from_rfc3339(s.trim())
@@ -614,6 +768,256 @@ mod r4_tests {
         };
         orient_network(&mut n);
         assert!(n.local_ip.is_none() && n.remote_ip.is_none());
+    }
+}
+
+#[cfg(test)]
+mod phase2_context_tests {
+    use super::*;
+    use crate::Model::{Finding, SuspiciousMark};
+
+    #[test]
+    fn sysmon_1_extracts_original_filename_integrity_and_logon_id() {
+        let system = HashMap::from([
+            ("Provider".into(), "Microsoft-Windows-Sysmon".into()),
+            (
+                "Channel".into(),
+                "Microsoft-Windows-Sysmon/Operational".into(),
+            ),
+        ]);
+        let data = HashMap::from([
+            ("ProcessId".into(), "4820".into()),
+            ("ParentProcessId".into(), "1200".into()),
+            ("Image".into(), r"C:\Users\Public\updater.exe".into()),
+            ("ParentImage".into(), r"C:\Windows\explorer.exe".into()),
+            ("OriginalFileName".into(), "PowerShell.EXE".into()),
+            ("IntegrityLevel".into(), "System".into()),
+            ("LogonId".into(), "0x000003E7".into()),
+        ]);
+        let mut n = Normalized::default();
+        map_event(&mut n, &system, &data, 1);
+        let p = n.process.unwrap();
+        assert_eq!(p.original_file_name.as_deref(), Some("PowerShell.EXE"));
+        assert_eq!(p.integrity_level.as_deref(), Some("System"));
+        assert_eq!(p.logon_id.as_deref(), Some("0x3e7"));
+    }
+
+    #[test]
+    fn sysmon_22_extracts_dns_query_and_deduped_canonical_ips() {
+        let system = HashMap::from([
+            ("Provider".into(), "Microsoft-Windows-Sysmon".into()),
+            (
+                "Channel".into(),
+                "Microsoft-Windows-Sysmon/Operational".into(),
+            ),
+        ]);
+        let data = HashMap::from([
+            ("ProcessId".into(), "1500".into()),
+            ("Image".into(), r"C:\Windows\System32\svchost.exe".into()),
+            ("QueryName".into(), "API.Example.COM".into()),
+            ("QueryStatus".into(), "0".into()),
+            (
+                "QueryResults".into(),
+                "type: 5 edge.example.com;::ffff:93.184.216.34;93.184.216.34;2606:2800:220:1:248:1893:25c8:1946;".into(),
+            ),
+        ]);
+        let mut n = Normalized::default();
+        map_event(&mut n, &system, &data, 22);
+        let dns = n.dns.unwrap();
+        assert_eq!(dns.query_name.as_deref(), Some("api.example.com"));
+        assert_eq!(
+            dns.resolved_ips,
+            vec!["93.184.216.34", "2606:2800:220:1:248:1893:25c8:1946"]
+        );
+        assert_eq!(dns.query_status.as_deref(), Some("0"));
+    }
+
+    #[test]
+    fn security_4688_extracts_parent_image_and_logon_id() {
+        let system = HashMap::from([
+            (
+                "Provider".into(),
+                "Microsoft-Windows-Security-Auditing".into(),
+            ),
+            ("Channel".into(), "Security".into()),
+        ]);
+        let data = HashMap::from([
+            ("NewProcessId".into(), "0x12d4".into()),
+            ("ProcessId".into(), "0x4b0".into()),
+            (
+                "NewProcessName".into(),
+                r"C:\Windows\System32\cmd.exe".into(),
+            ),
+            (
+                "ParentProcessName".into(),
+                r"C:\Program Files\Microsoft Office\WINWORD.EXE".into(),
+            ),
+            ("SubjectLogonId".into(), "0x000A4F10".into()),
+        ]);
+        let mut n = Normalized::default();
+        map_event(&mut n, &system, &data, 4688);
+        let p = n.process.unwrap();
+        assert_eq!(p.pid, 0x12d4);
+        assert_eq!(p.ppid, 0x4b0);
+        assert_eq!(
+            p.parent_image.as_deref(),
+            Some(r"C:\Program Files\Microsoft Office\WINWORD.EXE")
+        );
+        assert_eq!(p.logon_id.as_deref(), Some("0xa4f10"));
+    }
+
+    #[test]
+    fn system_7045_extracts_service_facts() {
+        let system = HashMap::from([
+            ("Provider".into(), "Service Control Manager".into()),
+            ("Channel".into(), "System".into()),
+        ]);
+        let data = HashMap::from([
+            ("ServiceName".into(), "UpdaterSvc".into()),
+            (
+                "ImagePath".into(),
+                r"cmd.exe /c C:\Users\Public\svc.exe".into(),
+            ),
+            ("ServiceType".into(), "user mode service".into()),
+            ("StartType".into(), "auto start".into()),
+            ("AccountName".into(), "LocalSystem".into()),
+        ]);
+        let mut n = Normalized::default();
+        map_event(&mut n, &system, &data, 7045);
+        assert_eq!(n.event_type, "service");
+        let svc = n.service.unwrap();
+        assert_eq!(svc.service_name.as_deref(), Some("UpdaterSvc"));
+        assert_eq!(
+            svc.image_path.as_deref(),
+            Some(r"cmd.exe /c C:\Users\Public\svc.exe")
+        );
+        assert_eq!(svc.account_name.as_deref(), Some("LocalSystem"));
+    }
+
+    #[test]
+    fn optional_sysmon_8_10_11_13_extract_os_op_facts() {
+        let system = HashMap::from([
+            ("Provider".into(), "Microsoft-Windows-Sysmon".into()),
+            (
+                "Channel".into(),
+                "Microsoft-Windows-Sysmon/Operational".into(),
+            ),
+        ]);
+
+        let mut n10 = Normalized::default();
+        map_event(
+            &mut n10,
+            &system,
+            &HashMap::from([
+                ("SourceProcessId".into(), "5001".into()),
+                ("SourceImage".into(), r"C:\Users\Public\dump.exe".into()),
+                ("TargetProcessId".into(), "712".into()),
+                (
+                    "TargetImage".into(),
+                    r"C:\Windows\System32\lsass.exe".into(),
+                ),
+                ("GrantedAccess".into(), "0x1010".into()),
+            ]),
+            10,
+        );
+        assert_eq!(n10.process.as_ref().unwrap().pid, 5001);
+        let op10 = n10.os_op.unwrap();
+        assert_eq!(op10.kind, "process_access");
+        assert_eq!(op10.granted_access.as_deref(), Some("0x1010"));
+        assert_eq!(op10.target_pid, Some(712));
+
+        let mut n8 = Normalized::default();
+        map_event(
+            &mut n8,
+            &system,
+            &HashMap::from([
+                ("SourceProcessId".into(), "5002".into()),
+                ("SourceImage".into(), r"C:\Users\Public\inj.exe".into()),
+                ("TargetProcessId".into(), "1200".into()),
+                ("TargetImage".into(), r"C:\Windows\explorer.exe".into()),
+            ]),
+            8,
+        );
+        assert_eq!(n8.os_op.unwrap().kind, "create_remote_thread");
+
+        let mut n11 = Normalized::default();
+        map_event(
+            &mut n11,
+            &system,
+            &HashMap::from([
+                ("ProcessId".into(), "5003".into()),
+                ("Image".into(), r"C:\Users\Public\drop.exe".into()),
+                (
+                    "TargetFilename".into(),
+                    r"C:\Users\Alice\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup\run.exe".into(),
+                ),
+            ]),
+            11,
+        );
+        assert_eq!(n11.os_op.unwrap().kind, "file_create");
+
+        let mut n13 = Normalized::default();
+        map_event(
+            &mut n13,
+            &system,
+            &HashMap::from([
+                ("ProcessId".into(), "5004".into()),
+                ("Image".into(), r"C:\Users\Public\persist.exe".into()),
+                (
+                    "TargetObject".into(),
+                    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Updater".into(),
+                ),
+                ("Details".into(), r"C:\Users\Public\persist.exe".into()),
+            ]),
+            13,
+        );
+        let op13 = n13.os_op.unwrap();
+        assert_eq!(op13.kind, "registry_set");
+        assert_eq!(
+            op13.details.as_deref(),
+            Some(r"C:\Users\Public\persist.exe")
+        );
+    }
+
+    #[test]
+    fn legacy_normalized_and_finding_json_remain_backward_compatible() {
+        let legacy_norm = r#"{
+            "event_id": "e1",
+            "agent_id": "a1",
+            "event_type": "process",
+            "source": "Sysmon",
+            "source_event_key": "Sysmon|1",
+            "event_time": "2026-11-29T00:00:00Z",
+            "observed_at": "2026-11-29T00:00:01Z",
+            "schema_version": 1,
+            "process": { "pid": 42, "ppid": 10 }
+        }"#;
+        let parsed: Normalized = serde_json::from_str(legacy_norm).unwrap();
+        assert!(parsed.dns.is_none() && parsed.service.is_none() && parsed.os_op.is_none());
+        assert!(parsed.process.unwrap().original_file_name.is_none());
+
+        let legacy_finding = r#"{
+            "finding_id": "f1",
+            "rule_id": "powershell_encoded",
+            "points": 30,
+            "severity": "high",
+            "reason": "legacy",
+            "event_ids": ["e1"]
+        }"#;
+        let finding: Finding = serde_json::from_str(legacy_finding).unwrap();
+        assert!(finding.rule_version.is_none() && finding.matched_flags.is_empty());
+
+        let mark = SuspiciousMark {
+            mark_id: "mk-1".into(),
+            dedupe_key: "suspicious:root-1:rev1".into(),
+            suspicious_behavior_score: 7.4,
+            severity: "high".into(),
+            status: "SUSPICIOUS".into(),
+            ..Default::default()
+        };
+        let serialized = serde_json::to_string(&mark).unwrap();
+        assert!(serialized.contains("\"suspicious_behavior_score\":7.4"));
+        assert!(!serialized.contains("score_scale"));
     }
 }
 

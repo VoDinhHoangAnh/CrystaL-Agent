@@ -1,11 +1,15 @@
 #[cfg(test)]
 use std::fs::{self, OpenOptions};
-use std::path::{Path, PathBuf};
+use std::{
+    fs::File,
+    io::{BufRead, BufReader, Read, Seek, SeekFrom},
+    path::{Path, PathBuf},
+};
 
 use serde::Serialize;
 
 use crate::{
-    Model::{Assessment, Normalized, PersistInput},
+    Model::{Assessment, Normalized, PersistInput, SuspiciousMark},
     Repository::LogArchive,
 };
 
@@ -174,6 +178,146 @@ impl LogArchive for FileLogArchive {
             &mut self.session,
         )
     }
+
+    fn append_suspicious(&mut self, mark: &SuspiciousMark) -> Result<(), String> {
+        let mark = self.privacy.sanitize(mark)?;
+        let mut line = serde_json::to_vec(&mark).map_err(|error| error.to_string())?;
+        line.push(b'\n');
+        let destinations = self
+            .destinations()
+            .into_iter()
+            .map(|p| std::path::absolute(p).map_err(|_| "invalid archive path"))
+            .collect::<Result<Vec<_>, _>>()?;
+        if !self.batching {
+            return self.journal.append(
+                &destinations,
+                "Suspicious",
+                &line,
+                self.minimum_free_bytes,
+                self.privacy,
+            );
+        }
+        self.journal.append_cached(
+            &destinations,
+            "Suspicious",
+            &line,
+            self.minimum_free_bytes,
+            self.privacy,
+            &mut self.session,
+        )
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ReverseIndexHit {
+    pub event_id: String,
+    pub category: String,
+    pub file_path: PathBuf,
+    pub offset: u64,
+    pub len: usize,
+    pub process_instance_id: String,
+}
+
+/// Looks up an archived event or suspicious mark in `O(1)` disk seek using
+/// `archive-control/reverse.idx`. Returns the parsed JSON line after privacy sanitization.
+pub fn lookup_archived_record(
+    control_dir: &Path,
+    event_id: &str,
+    privacy: crate::Privacy::PrivacyPolicy,
+) -> Result<Option<(ReverseIndexHit, serde_json::Value)>, String> {
+    let idx_path = control_dir.join("reverse.idx");
+    let file = match File::open(&idx_path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.to_string()),
+    };
+    let mut matched: Option<ReverseIndexHit> = None;
+    for line in BufReader::new(file).lines() {
+        let line = line.map_err(|e| e.to_string())?;
+        let parts: Vec<&str> = line.split('\t').collect();
+        if parts.len() < 5 || parts[0] != event_id {
+            continue;
+        }
+        let Ok(offset) = parts[3].parse::<u64>() else {
+            continue;
+        };
+        let Ok(len) = parts[4].parse::<usize>() else {
+            continue;
+        };
+        if len == 0 || len > 4 * 1024 * 1024 {
+            continue;
+        }
+        matched = Some(ReverseIndexHit {
+            event_id: parts[0].to_owned(),
+            category: parts[1].to_owned(),
+            file_path: PathBuf::from(parts[2]),
+            offset,
+            len,
+            process_instance_id: parts.get(5).copied().unwrap_or("").to_owned(),
+        });
+    }
+    let Some(hit) = matched else {
+        return Ok(None);
+    };
+    let mut seg = File::open(&hit.file_path).map_err(|e| e.to_string())?;
+    seg.seek(SeekFrom::Start(hit.offset))
+        .map_err(|e| e.to_string())?;
+    let mut buf = vec![0u8; hit.len];
+    seg.read_exact(&mut buf).map_err(|e| e.to_string())?;
+    let value: serde_json::Value =
+        serde_json::from_slice(&buf).map_err(|e| format!("corrupt archived JSON line: {e}"))?;
+    let safe = privacy.sanitize(&value)?;
+    Ok(Some((hit, safe)))
+}
+
+/// Reads recent `SuspiciousMark` entries across `Suspicious.log` and rotated segments.
+pub fn read_suspicious_marks(
+    log_dirs: &[PathBuf],
+    privacy: crate::Privacy::PrivacyPolicy,
+    min_score: f64,
+    limit: usize,
+) -> Result<Vec<SuspiciousMark>, String> {
+    let mut marks = Vec::new();
+    for dir in log_dirs {
+        let entries = match std::fs::read_dir(dir) {
+            Ok(e) => e,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.to_string()),
+        };
+        let mut files: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name().and_then(|n| n.to_str()).is_some_and(|name| {
+                    name == "Suspicious.log"
+                        || (name.starts_with("Suspicious.") && name.ends_with(".log"))
+                })
+            })
+            .collect();
+        files.sort();
+        for path in files {
+            let file = File::open(&path).map_err(|e| e.to_string())?;
+            for line in BufReader::new(file).lines() {
+                let line = line.map_err(|e| e.to_string())?;
+                if line.trim().is_empty() {
+                    continue;
+                }
+                let Ok(mark) = serde_json::from_str::<SuspiciousMark>(&line) else {
+                    continue;
+                };
+                if mark.suspicious_behavior_score < min_score {
+                    continue;
+                }
+                let safe = privacy.sanitize(&mark)?;
+                marks.push(safe);
+            }
+        }
+    }
+    marks.sort_by(|a, b| b.event_time.cmp(&a.event_time));
+    if limit > 0 && marks.len() > limit {
+        marks.truncate(limit);
+    }
+    Ok(marks)
 }
 
 #[cfg(test)]

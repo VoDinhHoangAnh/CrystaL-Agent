@@ -1,0 +1,230 @@
+{"ts": "2026-11-16T08:04:07", "session_id": "N-TRAIN-01", "event": "LOGIN"}
+{"ts": "2026-11-16T08:04:08", "session_id": "N-TRAIN-01", "event": "KEYSTROKE", "_ghi_chu": "ngoài danh sách, phải bị bỏ"}
+{"ts": "2026-11-16T08:05:08", "session_id": "N-TRAIN-01", "event": "PROC_EXEC_EDITOR"}
+{"ts": "2026-11-16T08:08:14", "session_id": "N-TRAIN-01", "event": "FILE_OPEN_DOC"}
+{"ts": "2026-11-16T08:11:04", "session_id": "N-TRAIN-01", "event": "FILE_SAVE_DOC"}
+{"ts": "2026-11-16T08:11:05", "session_id": "N-TRAIN-01", "event": "SCREEN_CAPTURE", "_ghi_chu": "ngoài danh sách, phải bị bỏ"}
+{"ts": "2026-11-16T08:13:30", "session_id": "N-TRAIN-01", "event": "PROC_EXEC_BROWSER"}
+{"ts": "2026-11-16T08:14:55", "session_id": "N-TRAIN-01", "event": "NET_CONNECT_LAB"}
+{"ts": "2026-11-16T08:18:42", "session_id": "N-TRAIN-01", "event": "LOGOUT"}
+{"ts": "2026-11-16T08:22:12", "session_id": "N-TRAIN-02", "event": "LOGIN"}
+{"ts": "2026-11-16T08:22:13", "session_id": "N-TRAIN-02", "event": "CLIPBOARD_READ", "_ghi_chu": "ngoài danh sách, phải bị bỏ"}
+{"ts": "2026-11-16T08:24:33", "session_id": "N-TRAIN-02", "event": "PROC_EXEC_EDITOR"}
+{"ts": "2026-11-16T08:25:47", "session_id": "N-TRAIN-02", "event": "FILE_OPEN_DOC"}
+{"ts": "2026-11-16T08:29:30", "session_id": "N-TRAIN-02", "event": "FILE_SAVE_DOC"}
+{"ts": "2026-11-16T08:32:57", "session_id": "N-TRAIN-02", "event": "PROC_EXEC_BROWSER"}
+{"ts": "2026-11-16T08:36:50", "session_id": "N-TRAIN-02", "event": "NET_CONNECT_LAB"}
+{"ts": "2026-11-16T08:38:40", "session_id": "N-TRAIN-02", "event": "LOGOUT"}
+{"ts": "2026-11-16T08:40:08", "session_id": "N-TRAIN-03", "event": "LOGIN"}
+{"ts": "2026-11-16T08:40:09", "session_id": "N-TRAIN-03", "event": "KEYSTROKE", "_ghi_chu": "ngoài danh sách, phải bị bỏ"}
+{"ts": "2026-11-16T08:43:23", "session_id": "N-TRAIN-03", "event": "PROC_EXEC_BROWSER"}
+{"ts": "2026-11-16T08:47:40", "session_id": "N-TRAIN-03", "event": "NET_CONNECT_LAB"}
+{"ts": "2026-11-16T08:50:53", "session_id": "N-TRAIN-03", "event": "FILE_OPEN_DOC"}
+{"ts": "2026-11-16T08:55:04", "session_id": "N-TRAIN-03", "event": "PROC_EXEC_EDITOR"}
+{"ts": "2026-11-16T08:59:07", "session_id": "N-TRAIN-03", "event": "FILE_SAVE_DOC"}
+{"ts": "2026-11-16T08:59:27", "session_id": "N-TRAIN-03", "event": "LOGOUT"}
+{"ts": "2026-11-16T09:00:07", "session_id": "N-TRAIN-04", "event": "LOGIN"}
+{"ts": "2026-11-16T09:05:04", "session_id": "N-TRAIN-04", "event": "PROC_EXEC_BROWSER"}
+{"ts": "2026-11-16T09:06:06", "session_id": "N-TRAIN-04", "event": "NET_CONNECT_LAB"}
+{"ts": "2026-11-16T09:08:48", "session_id": "N-TRAIN-04", "event": "NET_CONNECT_LAB"}
+{"ts": "2026-11-16T09:13:23", "session_id": "N-TRAIN-04", "event": "LOGOUT"}
+{"ts": "2026-11-16T09:13:24", "session_id": "N-TRAIN-04", "event": "KEYSTROKE", "_ghi_chu": "ngoài danh sách, phải bị bỏ"}
+{"ts": "2026-11-16T09:16:28", "session_id": "N-TRAIN-05", "event": "LOGIN"}
+{"ts": "2026-11-16T09:17:40", "session_id": "N-TRAIN-05", "event": "PROC_EXEC_EDITOR"}
+{"ts": "2026-11-16T09:20:09", "session_id": "N-TRAIN-05", "event": "FILE_OPEN_DOC"}
+{"ts": "2026-11-16T09:20:10", "session_id": "N-TRAIN-05", "event": "KEYSTROKE", "_ghi_chu": "ngoài danh sách, phải bị bỏ"}
+{"ts": "2026-11-16T09:22:38", "session_id": "N-TRAIN-05", "event": "FILE_SAVE_DOC"}
+{"ts": "2026-11-16T09:24:23", "session_id": "N-TRAIN-05", "event": "PROC_EXEC_BROWSER"}
+{"ts": "2026-11-16T09:24:24", "session_id": "N-TRAIN-05", "event": "SCREEN_CAPTURE", "_ghi_chu": "ngoài danh sách, phải bị bỏ"}
+{"ts": "2026-11-16T09:26:31", "session_id": "N-TRAIN-05", "event": "NET_CONNECT_LAB"}
+{"ts": "2026-11-16T09:31:17", "session_id": "N-TRAIN-05", "event": "LOGOUT"}
+{"ts": "2026-11-16T09:34:04", "session_id": "N-TRAIN-06", "event": "LOGIN"}
+{"ts": "2026-11-16T09:34:05", "session_id": "N-TRAIN-06", "event": "CLIPBOARD_READ", "_ghi_chu": "ngoài danh sách, phải bị bỏ"}
+{"ts": "2026-11-16T09:38:12", "session_id": "N-TRAIN-06", "event": "PROC_EXEC_EDITOR"}
+{"ts": "2026-11-16T09:42:12", "session_id": "N-TRAIN-06", "event": "FILE_OPEN_DOC"}
+{"ts": "2026-11-16T09:43:24", "session_id": "N-TRAIN-06", "event": "FILE_SAVE_DOC"}
+{"ts": "2026-11-16T09:43:25", "session_id": "N-TRAIN-06", "event": "KEYSTROKE", "_ghi_chu": "ngoài danh sách, phải bị bỏ"}
+{"ts": "2026-11-16T09:44:05", "session_id": "N-TRAIN-06", "event": "PROC_EXEC_BROWSER"}
+{"ts": "2026-11-16T09:48:50", "session_id": "N-TRAIN-06", "event": "NET_CONNECT_LAB"}
+{"ts": "2026-11-16T09:52:32", "session_id": "N-TRAIN-06", "event": "LOGOUT"}
+{"ts": "2026-11-16T09:54:45", "session_id": "N-TRAIN-07", "event": "LOGIN"}
+{"ts": "2026-11-16T09:54:46", "session_id": "N-TRAIN-07", "event": "CLIPBOARD_READ", "_ghi_chu": "ngoài danh sách, phải bị bỏ"}
+{"ts": "2026-11-16T09:56:14", "session_id": "N-TRAIN-07", "event": "PROC_EXEC_EDITOR"}
+{"ts": "2026-11-16T09:58:52", "session_id": "N-TRAIN-07", "event": "FILE_OPEN_DOC"}
+{"ts": "2026-11-16T09:59:31", "session_id": "N-TRAIN-07", "event": "FILE_SAVE_DOC"}
+{"ts": "2026-11-16T09:59:32", "session_id": "N-TRAIN-07", "event": "CLIPBOARD_READ", "_ghi_chu": "ngoài danh sách, phải bị bỏ"}
+{"ts": "2026-11-16T10:03:46", "session_id": "N-TRAIN-07", "event": "PROC_EXEC_BROWSER"}
+{"ts": "2026-11-16T10:04:13", "session_id": "N-TRAIN-07", "event": "NET_CONNECT_LAB"}
+{"ts": "2026-11-16T10:05:39", "session_id": "N-TRAIN-07", "event": "LOGOUT"}
+{"ts": "2026-11-16T10:10:22", "session_id": "N-TRAIN-08", "event": "LOGIN"}
+{"ts": "2026-11-16T10:10:23", "session_id": "N-TRAIN-08", "event": "CLIPBOARD_READ", "_ghi_chu": "ngoài danh sách, phải bị bỏ"}
+{"ts": "2026-11-16T10:11:16", "session_id": "N-TRAIN-08", "event": "PROC_EXEC_BROWSER"}
+{"ts": "2026-11-16T10:15:21", "session_id": "N-TRAIN-08", "event": "NET_CONNECT_LAB"}
+{"ts": "2026-11-16T10:17:58", "session_id": "N-TRAIN-08", "event": "FILE_OPEN_DOC"}
+{"ts": "2026-11-16T10:17:59", "session_id": "N-TRAIN-08", "event": "SCREEN_CAPTURE", "_ghi_chu": "ngoài danh sách, phải bị bỏ"}
+{"ts": "2026-11-16T10:22:47", "session_id": "N-TRAIN-08", "event": "PROC_EXEC_EDITOR"}
+{"ts": "2026-11-16T10:25:46", "session_id": "N-TRAIN-08", "event": "FILE_SAVE_DOC"}
+{"ts": "2026-11-16T10:25:47", "session_id": "N-TRAIN-08", "event": "SCREEN_CAPTURE", "_ghi_chu": "ngoài danh sách, phải bị bỏ"}
+{"ts": "2026-11-16T10:29:02", "session_id": "N-TRAIN-08", "event": "LOGOUT"}
+{"ts": "2026-11-16T10:29:59", "session_id": "N-TRAIN-09", "event": "LOGIN"}
+{"ts": "2026-11-16T10:32:28", "session_id": "N-TRAIN-09", "event": "PROC_EXEC_BROWSER"}
+{"ts": "2026-11-16T10:32:29", "session_id": "N-TRAIN-09", "event": "KEYSTROKE", "_ghi_chu": "ngoài danh sách, phải bị bỏ"}
+{"ts": "2026-11-16T10:36:09", "session_id": "N-TRAIN-09", "event": "NET_CONNECT_LAB"}
+{"ts": "2026-11-16T10:37:21", "session_id": "N-TRAIN-09", "event": "NET_CONNECT_LAB"}
+{"ts": "2026-11-16T10:38:22", "session_id": "N-TRAIN-09", "event": "LOGOUT"}
+{"ts": "2026-11-16T10:40:18", "session_id": "N-TRAIN-10", "event": "LOGIN"}
+{"ts": "2026-11-16T10:40:45", "session_id": "N-TRAIN-10", "event": "PROC_EXEC_BROWSER"}
+{"ts": "2026-11-16T10:40:46", "session_id": "N-TRAIN-10", "event": "KEYSTROKE", "_ghi_chu": "ngoài danh sách, phải bị bỏ"}
+{"ts": "2026-11-16T10:41:18", "session_id": "N-TRAIN-10", "event": "NET_CONNECT_LAB"}
+{"ts": "2026-11-16T10:43:00", "session_id": "N-TRAIN-10", "event": "NET_CONNECT_LAB"}
+{"ts": "2026-11-16T10:46:54", "session_id": "N-TRAIN-10", "event": "LOGOUT"}
+{"ts": "2026-11-16T10:49:20", "session_id": "N-TRAIN-11", "event": "LOGIN"}
+{"ts": "2026-11-16T10:53:35", "session_id": "N-TRAIN-11", "event": "PROC_EXEC_BROWSER"}
+{"ts": "2026-11-16T10:56:00", "session_id": "N-TRAIN-11", "event": "NET_CONNECT_LAB"}
+{"ts": "2026-11-16T10:57:25", "session_id": "N-TRAIN-11", "event": "FILE_OPEN_DOC"}
+{"ts": "2026-11-16T11:01:02", "session_id": "N-TRAIN-11", "event": "PROC_EXEC_EDITOR"}
+{"ts": "2026-11-16T11:03:45", "session_id": "N-TRAIN-11", "event": "FILE_SAVE_DOC"}
+{"ts": "2026-11-16T11:03:46", "session_id": "N-TRAIN-11", "event": "KEYSTROKE", "_ghi_chu": "ngoài danh sách, phải bị bỏ"}
+{"ts": "2026-11-16T11:07:02", "session_id": "N-TRAIN-11", "event": "LOGOUT"}
+{"ts": "2026-11-16T11:09:26", "session_id": "N-TRAIN-12", "event": "LOGIN"}
+{"ts": "2026-11-16T11:12:13", "session_id": "N-TRAIN-12", "event": "PROC_EXEC_BROWSER"}
+{"ts": "2026-11-16T11:12:14", "session_id": "N-TRAIN-12", "event": "KEYSTROKE", "_ghi_chu": "ngoài danh sách, phải bị bỏ"}
+{"ts": "2026-11-16T11:14:57", "session_id": "N-TRAIN-12", "event": "NET_CONNECT_LAB"}
+{"ts": "2026-11-16T11:16:35", "session_id": "N-TRAIN-12", "event": "NET_CONNECT_LAB"}
+{"ts": "2026-11-16T11:19:36", "session_id": "N-TRAIN-12", "event": "LOGOUT"}
+{"ts": "2026-11-16T11:23:26", "session_id": "N-TRAIN-13", "event": "LOGIN"}
+{"ts": "2026-11-16T11:25:39", "session_id": "N-TRAIN-13", "event": "PROC_EXEC_BROWSER"}
+{"ts": "2026-11-16T11:25:40", "session_id": "N-TRAIN-13", "event": "SCREEN_CAPTURE", "_ghi_chu": "ngoài danh sách, phải bị bỏ"}
+{"ts": "2026-11-16T11:29:56", "session_id": "N-TRAIN-13", "event": "NET_CONNECT_LAB"}
+{"ts": "2026-11-16T11:33:39", "session_id": "N-TRAIN-13", "event": "FILE_OPEN_DOC"}
+{"ts": "2026-11-16T11:33:40", "session_id": "N-TRAIN-13", "event": "CLIPBOARD_READ", "_ghi_chu": "ngoài danh sách, phải bị bỏ"}
+{"ts": "2026-11-16T11:37:42", "session_id": "N-TRAIN-13", "event": "PROC_EXEC_EDITOR"}
+{"ts": "2026-11-16T11:38:02", "session_id": "N-TRAIN-13", "event": "FILE_SAVE_DOC"}
+{"ts": "2026-11-16T11:39:49", "session_id": "N-TRAIN-13", "event": "LOGOUT"}
+{"ts": "2026-11-16T11:41:08", "session_id": "N-TRAIN-14", "event": "LOGIN"}
+{"ts": "2026-11-16T11:44:00", "session_id": "N-TRAIN-14", "event": "PROC_EXEC_BROWSER"}
+{"ts": "2026-11-16T11:48:16", "session_id": "N-TRAIN-14", "event": "NET_CONNECT_LAB"}
+{"ts": "2026-11-16T11:49:57", "session_id": "N-TRAIN-14", "event": "NET_CONNECT_LAB"}
+{"ts": "2026-11-16T11:51:47", "session_id": "N-TRAIN-14", "event": "LOGOUT"}
+{"ts": "2026-11-16T11:53:25", "session_id": "N-TRAIN-15", "event": "LOGIN"}
+{"ts": "2026-11-16T11:57:38", "session_id": "N-TRAIN-15", "event": "PROC_EXEC_BROWSER"}
+{"ts": "2026-11-16T11:59:34", "session_id": "N-TRAIN-15", "event": "NET_CONNECT_LAB"}
+{"ts": "2026-11-16T11:59:35", "session_id": "N-TRAIN-15", "event": "KEYSTROKE", "_ghi_chu": "ngoài danh sách, phải bị bỏ"}
+{"ts": "2026-11-16T12:04:08", "session_id": "N-TRAIN-15", "event": "FILE_OPEN_DOC"}
+{"ts": "2026-11-16T12:05:07", "session_id": "N-TRAIN-15", "event": "PROC_EXEC_EDITOR"}
+{"ts": "2026-11-16T12:10:03", "session_id": "N-TRAIN-15", "event": "FILE_SAVE_DOC"}
+{"ts": "2026-11-16T12:14:33", "session_id": "N-TRAIN-15", "event": "LOGOUT"}
+{"ts": "2026-11-16T12:16:15", "session_id": "N-TRAIN-16", "event": "LOGIN"}
+{"ts": "2026-11-16T12:19:56", "session_id": "N-TRAIN-16", "event": "PROC_EXEC_BROWSER"}
+{"ts": "2026-11-16T12:23:44", "session_id": "N-TRAIN-16", "event": "NET_CONNECT_LAB"}
+{"ts": "2026-11-16T12:27:04", "session_id": "N-TRAIN-16", "event": "NET_CONNECT_LAB"}
+{"ts": "2026-11-16T12:28:23", "session_id": "N-TRAIN-16", "event": "LOGOUT"}
+{"ts": "2026-11-16T12:30:21", "session_id": "N-TRAIN-17", "event": "LOGIN"}
+{"ts": "2026-11-16T12:34:30", "session_id": "N-TRAIN-17", "event": "PROC_EXEC_BROWSER"}
+{"ts": "2026-11-16T12:34:31", "session_id": "N-TRAIN-17", "event": "CLIPBOARD_READ", "_ghi_chu": "ngoài danh sách, phải bị bỏ"}
+{"ts": "2026-11-16T12:35:57", "session_id": "N-TRAIN-17", "event": "NET_CONNECT_LAB"}
+{"ts": "2026-11-16T12:35:58", "session_id": "N-TRAIN-17", "event": "SCREEN_CAPTURE", "_ghi_chu": "ngoài danh sách, phải bị bỏ"}
+{"ts": "2026-11-16T12:36:23", "session_id": "N-TRAIN-17", "event": "FILE_OPEN_DOC"}
+{"ts": "2026-11-16T12:39:27", "session_id": "N-TRAIN-17", "event": "PROC_EXEC_EDITOR"}
+{"ts": "2026-11-16T12:39:28", "session_id": "N-TRAIN-17", "event": "KEYSTROKE", "_ghi_chu": "ngoài danh sách, phải bị bỏ"}
+{"ts": "2026-11-16T12:44:24", "session_id": "N-TRAIN-17", "event": "FILE_SAVE_DOC"}
+{"ts": "2026-11-16T12:47:20", "session_id": "N-TRAIN-17", "event": "LOGOUT"}
+{"ts": "2026-11-16T12:49:20", "session_id": "N-TRAIN-18", "event": "LOGIN"}
+{"ts": "2026-11-16T12:52:09", "session_id": "N-TRAIN-18", "event": "PROC_EXEC_BROWSER"}
+{"ts": "2026-11-16T12:52:10", "session_id": "N-TRAIN-18", "event": "SCREEN_CAPTURE", "_ghi_chu": "ngoài danh sách, phải bị bỏ"}
+{"ts": "2026-11-16T12:53:13", "session_id": "N-TRAIN-18", "event": "NET_CONNECT_LAB"}
+{"ts": "2026-11-16T12:54:26", "session_id": "N-TRAIN-18", "event": "NET_CONNECT_LAB"}
+{"ts": "2026-11-16T12:59:20", "session_id": "N-TRAIN-18", "event": "LOGOUT"}
+{"ts": "2026-11-16T13:03:44", "session_id": "N-TRAIN-19", "event": "LOGIN"}
+{"ts": "2026-11-16T13:05:05", "session_id": "N-TRAIN-19", "event": "PROC_EXEC_EDITOR"}
+{"ts": "2026-11-16T13:05:39", "session_id": "N-TRAIN-19", "event": "FILE_OPEN_DOC"}
+{"ts": "2026-11-16T13:05:40", "session_id": "N-TRAIN-19", "event": "CLIPBOARD_READ", "_ghi_chu": "ngoài danh sách, phải bị bỏ"}
+{"ts": "2026-11-16T13:10:24", "session_id": "N-TRAIN-19", "event": "FILE_SAVE_DOC"}
+{"ts": "2026-11-16T13:10:25", "session_id": "N-TRAIN-19", "event": "CLIPBOARD_READ", "_ghi_chu": "ngoài danh sách, phải bị bỏ"}
+{"ts": "2026-11-16T13:13:05", "session_id": "N-TRAIN-19", "event": "PROC_EXEC_BROWSER"}
+{"ts": "2026-11-16T13:14:47", "session_id": "N-TRAIN-19", "event": "NET_CONNECT_LAB"}
+{"ts": "2026-11-16T13:14:48", "session_id": "N-TRAIN-19", "event": "KEYSTROKE", "_ghi_chu": "ngoài danh sách, phải bị bỏ"}
+{"ts": "2026-11-16T13:15:46", "session_id": "N-TRAIN-19", "event": "LOGOUT"}
+{"ts": "2026-11-16T13:20:09", "session_id": "N-TRAIN-20", "event": "LOGIN"}
+{"ts": "2026-11-16T13:25:05", "session_id": "N-TRAIN-20", "event": "PROC_EXEC_BROWSER"}
+{"ts": "2026-11-16T13:25:54", "session_id": "N-TRAIN-20", "event": "NET_CONNECT_LAB"}
+{"ts": "2026-11-16T13:29:21", "session_id": "N-TRAIN-20", "event": "FILE_OPEN_DOC"}
+{"ts": "2026-11-16T13:34:07", "session_id": "N-TRAIN-20", "event": "PROC_EXEC_EDITOR"}
+{"ts": "2026-11-16T13:37:18", "session_id": "N-TRAIN-20", "event": "FILE_SAVE_DOC"}
+{"ts": "2026-11-16T13:41:46", "session_id": "N-TRAIN-20", "event": "LOGOUT"}
+{"ts": "2026-11-16T13:45:01", "session_id": "N-TRAIN-21", "event": "LOGIN"}
+{"ts": "2026-11-16T13:49:06", "session_id": "N-TRAIN-21", "event": "PROC_EXEC_EDITOR"}
+{"ts": "2026-11-16T13:50:53", "session_id": "N-TRAIN-21", "event": "FILE_OPEN_DOC"}
+{"ts": "2026-11-16T13:55:36", "session_id": "N-TRAIN-21", "event": "FILE_SAVE_DOC"}
+{"ts": "2026-11-16T13:55:37", "session_id": "N-TRAIN-21", "event": "KEYSTROKE", "_ghi_chu": "ngoài danh sách, phải bị bỏ"}
+{"ts": "2026-11-16T13:56:17", "session_id": "N-TRAIN-21", "event": "PROC_EXEC_BROWSER"}
+{"ts": "2026-11-16T14:01:17", "session_id": "N-TRAIN-21", "event": "NET_CONNECT_LAB"}
+{"ts": "2026-11-16T14:02:47", "session_id": "N-TRAIN-21", "event": "LOGOUT"}
+{"ts": "2026-11-16T14:05:56", "session_id": "N-TRAIN-22", "event": "LOGIN"}
+{"ts": "2026-11-16T14:09:12", "session_id": "N-TRAIN-22", "event": "PROC_EXEC_BROWSER"}
+{"ts": "2026-11-16T14:13:33", "session_id": "N-TRAIN-22", "event": "NET_CONNECT_LAB"}
+{"ts": "2026-11-16T14:17:42", "session_id": "N-TRAIN-22", "event": "NET_CONNECT_LAB"}
+{"ts": "2026-11-16T14:18:43", "session_id": "N-TRAIN-22", "event": "LOGOUT"}
+{"ts": "2026-11-16T14:23:19", "session_id": "N-TRAIN-23", "event": "LOGIN"}
+{"ts": "2026-11-16T14:28:06", "session_id": "N-TRAIN-23", "event": "PROC_EXEC_BROWSER"}
+{"ts": "2026-11-16T14:32:52", "session_id": "N-TRAIN-23", "event": "NET_CONNECT_LAB"}
+{"ts": "2026-11-16T14:35:55", "session_id": "N-TRAIN-23", "event": "FILE_OPEN_DOC"}
+{"ts": "2026-11-16T14:38:19", "session_id": "N-TRAIN-23", "event": "PROC_EXEC_EDITOR"}
+{"ts": "2026-11-16T14:38:20", "session_id": "N-TRAIN-23", "event": "KEYSTROKE", "_ghi_chu": "ngoài danh sách, phải bị bỏ"}
+{"ts": "2026-11-16T14:42:53", "session_id": "N-TRAIN-23", "event": "FILE_SAVE_DOC"}
+{"ts": "2026-11-16T14:42:54", "session_id": "N-TRAIN-23", "event": "SCREEN_CAPTURE", "_ghi_chu": "ngoài danh sách, phải bị bỏ"}
+{"ts": "2026-11-16T14:46:54", "session_id": "N-TRAIN-23", "event": "LOGOUT"}
+{"ts": "2026-11-16T14:49:03", "session_id": "N-TRAIN-24", "event": "LOGIN"}
+{"ts": "2026-11-16T14:49:24", "session_id": "N-TRAIN-24", "event": "PROC_EXEC_EDITOR"}
+{"ts": "2026-11-16T14:49:25", "session_id": "N-TRAIN-24", "event": "SCREEN_CAPTURE", "_ghi_chu": "ngoài danh sách, phải bị bỏ"}
+{"ts": "2026-11-16T14:50:30", "session_id": "N-TRAIN-24", "event": "FILE_OPEN_DOC"}
+{"ts": "2026-11-16T14:55:19", "session_id": "N-TRAIN-24", "event": "FILE_SAVE_DOC"}
+{"ts": "2026-11-16T14:56:13", "session_id": "N-TRAIN-24", "event": "PROC_EXEC_BROWSER"}
+{"ts": "2026-11-16T14:58:09", "session_id": "N-TRAIN-24", "event": "NET_CONNECT_LAB"}
+{"ts": "2026-11-16T14:58:10", "session_id": "N-TRAIN-24", "event": "CLIPBOARD_READ", "_ghi_chu": "ngoài danh sách, phải bị bỏ"}
+{"ts": "2026-11-16T15:02:24", "session_id": "N-TRAIN-24", "event": "LOGOUT"}
+{"ts": "2026-11-16T15:07:14", "session_id": "N-TRAIN-25", "event": "LOGIN"}
+{"ts": "2026-11-16T15:10:28", "session_id": "N-TRAIN-25", "event": "PROC_EXEC_BROWSER"}
+{"ts": "2026-11-16T15:10:53", "session_id": "N-TRAIN-25", "event": "NET_CONNECT_LAB"}
+{"ts": "2026-11-16T15:14:06", "session_id": "N-TRAIN-25", "event": "NET_CONNECT_LAB"}
+{"ts": "2026-11-16T15:15:15", "session_id": "N-TRAIN-25", "event": "LOGOUT"}
+{"ts": "2026-11-16T15:18:00", "session_id": "N-TRAIN-26", "event": "LOGIN"}
+{"ts": "2026-11-16T15:18:26", "session_id": "N-TRAIN-26", "event": "PROC_EXEC_EDITOR"}
+{"ts": "2026-11-16T15:20:01", "session_id": "N-TRAIN-26", "event": "FILE_OPEN_DOC"}
+{"ts": "2026-11-16T15:24:22", "session_id": "N-TRAIN-26", "event": "FILE_SAVE_DOC"}
+{"ts": "2026-11-16T15:24:23", "session_id": "N-TRAIN-26", "event": "KEYSTROKE", "_ghi_chu": "ngoài danh sách, phải bị bỏ"}
+{"ts": "2026-11-16T15:26:32", "session_id": "N-TRAIN-26", "event": "PROC_EXEC_BROWSER"}
+{"ts": "2026-11-16T15:26:33", "session_id": "N-TRAIN-26", "event": "SCREEN_CAPTURE", "_ghi_chu": "ngoài danh sách, phải bị bỏ"}
+{"ts": "2026-11-16T15:31:13", "session_id": "N-TRAIN-26", "event": "NET_CONNECT_LAB"}
+{"ts": "2026-11-16T15:31:14", "session_id": "N-TRAIN-26", "event": "CLIPBOARD_READ", "_ghi_chu": "ngoài danh sách, phải bị bỏ"}
+{"ts": "2026-11-16T15:36:02", "session_id": "N-TRAIN-26", "event": "LOGOUT"}
+{"ts": "2026-11-16T15:40:46", "session_id": "N-TRAIN-27", "event": "LOGIN"}
+{"ts": "2026-11-16T15:42:00", "session_id": "N-TRAIN-27", "event": "PROC_EXEC_BROWSER"}
+{"ts": "2026-11-16T15:42:01", "session_id": "N-TRAIN-27", "event": "KEYSTROKE", "_ghi_chu": "ngoài danh sách, phải bị bỏ"}
+{"ts": "2026-11-16T15:45:35", "session_id": "N-TRAIN-27", "event": "NET_CONNECT_LAB"}
+{"ts": "2026-11-16T15:49:21", "session_id": "N-TRAIN-27", "event": "NET_CONNECT_LAB"}
+{"ts": "2026-11-16T15:54:12", "session_id": "N-TRAIN-27", "event": "LOGOUT"}
+{"ts": "2026-11-16T15:56:12", "session_id": "N-TRAIN-28", "event": "LOGIN"}
+{"ts": "2026-11-16T15:56:13", "session_id": "N-TRAIN-28", "event": "SCREEN_CAPTURE", "_ghi_chu": "ngoài danh sách, phải bị bỏ"}
+{"ts": "2026-11-16T15:58:43", "session_id": "N-TRAIN-28", "event": "PROC_EXEC_BROWSER"}
+{"ts": "2026-11-16T15:58:44", "session_id": "N-TRAIN-28", "event": "SCREEN_CAPTURE", "_ghi_chu": "ngoài danh sách, phải bị bỏ"}
+{"ts": "2026-11-16T16:03:01", "session_id": "N-TRAIN-28", "event": "NET_CONNECT_LAB"}
+{"ts": "2026-11-16T16:07:35", "session_id": "N-TRAIN-28", "event": "FILE_OPEN_DOC"}
+{"ts": "2026-11-16T16:07:36", "session_id": "N-TRAIN-28", "event": "KEYSTROKE", "_ghi_chu": "ngoài danh sách, phải bị bỏ"}
+{"ts": "2026-11-16T16:12:16", "session_id": "N-TRAIN-28", "event": "PROC_EXEC_EDITOR"}
+{"ts": "2026-11-16T16:12:17", "session_id": "N-TRAIN-28", "event": "CLIPBOARD_READ", "_ghi_chu": "ngoài danh sách, phải bị bỏ"}
+{"ts": "2026-11-16T16:16:18", "session_id": "N-TRAIN-28", "event": "FILE_SAVE_DOC"}
+{"ts": "2026-11-16T16:17:15", "session_id": "N-TRAIN-28", "event": "LOGOUT"}
+{"ts": "2026-11-16T16:19:01", "session_id": "N-TRAIN-29", "event": "LOGIN"}
+{"ts": "2026-11-16T16:21:08", "session_id": "N-TRAIN-29", "event": "PROC_EXEC_BROWSER"}
+{"ts": "2026-11-16T16:25:36", "session_id": "N-TRAIN-29", "event": "NET_CONNECT_LAB"}
+{"ts": "2026-11-16T16:26:39", "session_id": "N-TRAIN-29", "event": "NET_CONNECT_LAB"}
+{"ts": "2026-11-16T16:26:40", "session_id": "N-TRAIN-29", "event": "KEYSTROKE", "_ghi_chu": "ngoài danh sách, phải bị bỏ"}
+{"ts": "2026-11-16T16:29:22", "session_id": "N-TRAIN-29", "event": "LOGOUT"}
+{"ts": "2026-11-16T16:34:21", "session_id": "N-TRAIN-30", "event": "LOGIN"}
+{"ts": "2026-11-16T16:34:58", "session_id": "N-TRAIN-30", "event": "PROC_EXEC_BROWSER"}
+{"ts": "2026-11-16T16:34:59", "session_id": "N-TRAIN-30", "event": "CLIPBOARD_READ", "_ghi_chu": "ngoài danh sách, phải bị bỏ"}
+{"ts": "2026-11-16T16:35:18", "session_id": "N-TRAIN-30", "event": "NET_CONNECT_LAB"}
+{"ts": "2026-11-16T16:35:19", "session_id": "N-TRAIN-30", "event": "CLIPBOARD_READ", "_ghi_chu": "ngoài danh sách, phải bị bỏ"}
+{"ts": "2026-11-16T16:36:03", "session_id": "N-TRAIN-30", "event": "NET_CONNECT_LAB"}
+{"ts": "2026-11-16T16:40:16", "session_id": "N-TRAIN-30", "event": "LOGOUT"}

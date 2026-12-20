@@ -1,0 +1,58 @@
+{"ts": "2026-11-16T16:55:03", "session_id": "N-TEST-02", "event": "PROC_EXEC_BROWSER"}
+{"ts": "2026-11-16T17:28:33", "session_id": "N-TEST-04", "event": "PROC_EXEC_EDITOR"}
+{"ts": "2026-11-16T17:50:19", "session_id": "N-TEST-05", "event": "FILE_SAVE_DOC"}
+{"ts": "2026-11-16T18:41:24", "session_id": "D-TEST-DV3", "event": "NET_CONNECT_UNKNOWN"}
+{"ts": "2026-11-16T17:57:18", "session_id": "N-TEST-05", "event": "NET_CONNECT_LAB"}
+{"ts": "2026-11-16T18:09:46", "session_id": "D-TEST-DV1", "event": "PROC_EXEC_SHELL"}
+{"ts": "2026-11-16T17:28:34", "session_id": "N-TEST-04", "event": "CLIPBOARD_READ", "_ghi_chu": "ngoài danh sách, phải bị bỏ"}
+{"ts": "2026-11-16T16:47:36", "session_id": "N-TEST-01", "event": "NET_CONNECT_LAB"}
+{"ts": "2026-11-16T18:00:38", "session_id": "N-TEST-05", "event": "LOGOUT"}
+{"ts": "2026-11-16T17:03:19", "session_id": "N-TEST-02", "event": "LOGOUT"}
+{"ts": "2026-11-16T17:43:47", "session_id": "N-TEST-05", "event": "PROC_EXEC_EDITOR"}
+{"ts": "2026-11-16T18:26:41", "session_id": "D-TEST-DV2", "event": "FILE_OPEN_SENSITIVE"}
+{"ts": "2026-11-16T18:22:08", "session_id": "D-TEST-DV2", "event": "LOGIN"}
+{"ts": "2026-11-16T18:17:04", "session_id": "D-TEST-DV1", "event": "NET_CONNECT_UNKNOWN"}
+{"ts": "2026-11-16T18:22:33", "session_id": "D-TEST-DV2", "event": "USB_MOUNT"}
+{"ts": "2026-11-16T17:06:35", "session_id": "N-TEST-03", "event": "LOGIN"}
+{"ts": "2026-11-16T18:39:20", "session_id": "D-TEST-DV3", "event": "LOGIN"}
+{"ts": "2026-11-16T17:32:40", "session_id": "N-TEST-04", "event": "FILE_SAVE_DOC"}
+{"ts": "2026-11-16T17:01:10", "session_id": "N-TEST-02", "event": "NET_CONNECT_LAB"}
+{"ts": "2026-11-16T17:13:37", "session_id": "N-TEST-03", "event": "NET_CONNECT_LAB"}
+{"ts": "2026-11-16T18:49:51", "session_id": "D-TEST-DV3", "event": "LOGOUT"}
+{"ts": "2026-11-16T18:44:58", "session_id": "D-TEST-DV3", "event": "SUDO"}
+{"ts": "2026-11-16T17:28:09", "session_id": "N-TEST-04", "event": "FILE_OPEN_DOC"}
+{"ts": "2026-11-16T16:52:05", "session_id": "N-TEST-02", "event": "LOGIN"}
+{"ts": "2026-11-16T17:20:59", "session_id": "N-TEST-04", "event": "LOGIN"}
+{"ts": "2026-11-16T17:09:16", "session_id": "N-TEST-03", "event": "PROC_EXEC_BROWSER"}
+{"ts": "2026-11-16T18:34:21", "session_id": "D-TEST-DV2", "event": "FILE_OPEN_SENSITIVE"}
+{"ts": "2026-11-16T17:39:01", "session_id": "N-TEST-05", "event": "LOGIN"}
+{"ts": "2026-11-16T17:54:26", "session_id": "N-TEST-05", "event": "SCREEN_CAPTURE", "_ghi_chu": "ngoài danh sách, phải bị bỏ"}
+{"ts": "2026-11-16T18:21:18", "session_id": "D-TEST-DV1", "event": "LOGOUT"}
+{"ts": "2026-11-16T17:10:00", "session_id": "N-TEST-03", "event": "NET_CONNECT_LAB"}
+{"ts": "2026-11-16T18:21:19", "session_id": "D-TEST-DV1", "event": "CLIPBOARD_READ", "_ghi_chu": "ngoài danh sách, phải bị bỏ"}
+{"ts": "2026-11-16T17:43:48", "session_id": "N-TEST-05", "event": "CLIPBOARD_READ", "_ghi_chu": "ngoài danh sách, phải bị bỏ"}
+{"ts": "2026-11-16T17:21:00", "session_id": "N-TEST-04", "event": "CLIPBOARD_READ", "_ghi_chu": "ngoài danh sách, phải bị bỏ"}
+{"ts": "2026-11-16T18:44:01", "session_id": "D-TEST-DV3", "event": "KEYSTROKE", "_ghi_chu": "ngoài danh sách, phải bị bỏ"}
+{"ts": "2026-11-16T17:28:10", "session_id": "N-TEST-04", "event": "CLIPBOARD_READ", "_ghi_chu": "ngoài danh sách, phải bị bỏ"}
+{"ts": "2026-11-16T18:38:37", "session_id": "D-TEST-DV2", "event": "LOGOUT"}
+{"ts": "2026-11-16T18:12:19", "session_id": "D-TEST-DV1", "event": "SUDO"}
+{"ts": "2026-11-16T16:50:22", "session_id": "N-TEST-01", "event": "LOGOUT"}
+{"ts": "2026-11-16T16:42:48", "session_id": "N-TEST-01", "event": "LOGIN"}
+{"ts": "2026-11-16T18:44:00", "session_id": "D-TEST-DV3", "event": "PROC_EXEC_SHELL"}
+{"ts": "2026-11-16T17:54:25", "session_id": "N-TEST-05", "event": "PROC_EXEC_BROWSER"}
+{"ts": "2026-11-16T16:59:13", "session_id": "N-TEST-02", "event": "NET_CONNECT_LAB"}
+{"ts": "2026-11-16T17:23:19", "session_id": "N-TEST-04", "event": "PROC_EXEC_BROWSER"}
+{"ts": "2026-11-16T18:40:41", "session_id": "D-TEST-DV3", "event": "PROC_EXEC_BROWSER"}
+{"ts": "2026-11-16T17:26:11", "session_id": "N-TEST-04", "event": "SCREEN_CAPTURE", "_ghi_chu": "ngoài danh sách, phải bị bỏ"}
+{"ts": "2026-11-16T16:44:52", "session_id": "N-TEST-01", "event": "NET_CONNECT_LAB"}
+{"ts": "2026-11-16T17:57:19", "session_id": "N-TEST-05", "event": "SCREEN_CAPTURE", "_ghi_chu": "ngoài danh sách, phải bị bỏ"}
+{"ts": "2026-11-16T16:43:08", "session_id": "N-TEST-01", "event": "PROC_EXEC_BROWSER"}
+{"ts": "2026-11-16T18:26:42", "session_id": "D-TEST-DV2", "event": "KEYSTROKE", "_ghi_chu": "ngoài danh sách, phải bị bỏ"}
+{"ts": "2026-11-16T18:29:32", "session_id": "D-TEST-DV2", "event": "FILE_OPEN_SENSITIVE"}
+{"ts": "2026-11-16T17:26:10", "session_id": "N-TEST-04", "event": "NET_CONNECT_LAB"}
+{"ts": "2026-11-16T17:16:21", "session_id": "N-TEST-03", "event": "LOGOUT"}
+{"ts": "2026-11-16T18:15:24", "session_id": "D-TEST-DV1", "event": "FILE_OPEN_SENSITIVE"}
+{"ts": "2026-11-16T17:37:32", "session_id": "N-TEST-04", "event": "LOGOUT"}
+{"ts": "2026-11-16T17:46:53", "session_id": "N-TEST-05", "event": "FILE_OPEN_DOC"}
+{"ts": "2026-11-16T16:52:06", "session_id": "N-TEST-02", "event": "SCREEN_CAPTURE", "_ghi_chu": "ngoài danh sách, phải bị bỏ"}
+{"ts": "2026-11-16T18:05:02", "session_id": "D-TEST-DV1", "event": "LOGIN"}

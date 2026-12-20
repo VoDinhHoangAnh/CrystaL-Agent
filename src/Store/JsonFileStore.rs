@@ -10,8 +10,8 @@ use uuid::Uuid;
 
 use crate::{
     Model::{
-        Checkpoint, CollectorHealth, Finding, PersistInput, ProcessNode, ProcessTrace, RawEnvelope,
-        TcpFlow, TraceEvent, TrackedEntity,
+        Checkpoint, CollectorHealth, EventDetail, Finding, PersistInput, ProcessNode, ProcessTrace,
+        RawEnvelope, TcpFlow, TraceEvent, TrackedEntity,
     },
     Repository::{Repository, RepositoryReader, StoreStats},
 };
@@ -226,6 +226,21 @@ impl JsonSnapshot {
 impl RepositoryReader for JsonSnapshot {
     fn trace_process(&self, selector: &str) -> Result<ProcessTrace, String> {
         self.inner.trace_process(selector)
+    }
+    fn trace_process_with_options(
+        &self,
+        selector: &str,
+        with_raw: bool,
+    ) -> Result<ProcessTrace, String> {
+        self.inner.trace_process_with_options(selector, with_raw)
+    }
+    fn get_event(
+        &self,
+        event_id: &str,
+        with_raw: bool,
+        context_secs: i64,
+    ) -> Result<Option<EventDetail>, String> {
+        self.inner.get_event(event_id, with_raw, context_secs)
     }
     fn stats(&self) -> StoreStats {
         self.inner.stats()
@@ -447,6 +462,9 @@ impl JsonStore {
                 .map(|r| &r.data),
         );
         graph
+    }
+    pub(crate) fn analyzed_inputs(&self) -> Vec<&PersistInput> {
+        self.doc.analyzed_events.iter().map(|r| &r.data).collect()
     }
     #[cfg(windows)]
     pub(crate) fn source_anchor(&self, channel: &str) -> Option<(String, String)> {
@@ -935,10 +953,138 @@ impl RepositoryReader for JsonStore {
         self.stats_inner()
     }
     fn trace_process(&self, selector: &str) -> Result<ProcessTrace, String> {
-        if selector.parse::<i64>().is_err()
+        self.trace_process_inner(selector, false)
+    }
+    fn trace_process_with_options(
+        &self,
+        selector: &str,
+        with_raw: bool,
+    ) -> Result<ProcessTrace, String> {
+        self.trace_process_inner(selector, with_raw)
+    }
+    fn get_event(
+        &self,
+        event_id: &str,
+        with_raw: bool,
+        context_secs: i64,
+    ) -> Result<Option<EventDetail>, String> {
+        let analyzed = self
+            .doc
+            .analyzed_events
+            .iter()
+            .find(|r| r.data.normalized.event_id == event_id);
+        let raw_record = self
+            .doc
+            .raw_events
+            .iter()
+            .find(|r| r.envelope.event_id == event_id)
+            .map(|r| r.envelope.clone());
+        if analyzed.is_none() && raw_record.is_none() {
+            return Ok(None);
+        }
+        let raw_status = if raw_record.is_some() {
+            "FOUND".to_owned()
+        } else {
+            "EXPIRED_BY_RETENTION".to_owned()
+        };
+        let mut context_events = Vec::new();
+        if let Some(target) = analyzed
+            && context_secs > 0
+        {
+            let target_time = target.data.normalized.event_time;
+            let target_proc = &target.data.process_instance_id;
+            let target_logon = target
+                .data
+                .normalized
+                .process
+                .as_ref()
+                .and_then(|p| p.logon_id.as_deref());
+            for rec in &self.doc.analyzed_events {
+                let row = &rec.data;
+                if row.normalized.event_id == event_id {
+                    continue;
+                }
+                if (row.normalized.event_time - target_time)
+                    .num_seconds()
+                    .abs()
+                    > context_secs
+                {
+                    continue;
+                }
+                let same_proc = !target_proc.is_empty() && row.process_instance_id == *target_proc;
+                let same_logon = target_logon.is_some()
+                    && row
+                        .normalized
+                        .process
+                        .as_ref()
+                        .and_then(|p| p.logon_id.as_deref())
+                        == target_logon;
+                if same_proc || same_logon {
+                    context_events.push(self.build_trace_event(row, false));
+                }
+            }
+            context_events.sort_by_key(|e| e.event_time);
+        }
+        Ok(Some(EventDetail {
+            event_id: event_id.to_owned(),
+            process_instance_id: analyzed
+                .map(|r| r.data.process_instance_id.clone())
+                .unwrap_or_default(),
+            normalized: analyzed.map(|r| r.data.normalized.clone()),
+            assessment: analyzed.map(|r| r.data.assessment.clone()),
+            archive_record: None,
+            raw_status,
+            raw: if with_raw { raw_record } else { None },
+            context_events,
+        }))
+    }
+}
+
+impl JsonStore {
+    fn build_trace_event(&self, row: &PersistInput, with_raw: bool) -> TraceEvent {
+        let n = &row.normalized;
+        let (raw_status, raw) = if with_raw {
+            match self
+                .doc
+                .raw_events
+                .iter()
+                .find(|r| r.envelope.event_id == n.event_id)
+            {
+                Some(r) => (Some("FOUND".into()), Some(r.envelope.clone())),
+                None => (Some("EXPIRED_BY_RETENTION".into()), None),
+            }
+        } else {
+            (None, None)
+        };
+        TraceEvent {
+            event_id: n.event_id.clone(),
+            event_type: n.event_type.clone(),
+            source: n.source.clone(),
+            event_time: n.event_time,
+            process: n.process.clone(),
+            network: n.network.clone(),
+            dns: n.dns.clone(),
+            service: n.service.clone(),
+            risk_score: row.assessment.score,
+            suspicious_behavior_score: Some(
+                ((row.assessment.score as f64) / 10.0 * 10.0).round() / 10.0,
+            ),
+            severity: row.assessment.severity.clone(),
+            findings: row.assessment.findings.clone(),
+            raw_status,
+            raw,
+        }
+    }
+
+    fn trace_process_inner(&self, selector: &str, with_raw: bool) -> Result<ProcessTrace, String> {
+        let is_service_selector = selector.starts_with("service:");
+        if !is_service_selector
+            && selector.parse::<i64>().is_err()
             && uuid::Uuid::parse_str(selector.trim_matches(['{', '}'])).is_err()
         {
-            return Err("invalid process selector; expected PID or GUID".into());
+            return Err(
+                "invalid process selector; expected PID, GUID, or process_instance_id".into(),
+            );
         }
         let mut trace = ProcessTrace {
             selector: selector.into(),
@@ -958,17 +1104,19 @@ impl RepositoryReader for JsonStore {
                     row.parent_process_instance_id.clone(),
                 );
             }
-            if let Some(p) = &row.normalized.process {
-                let matches =
-                    p.process_guid.as_deref().is_some_and(|g| {
-                        selector_guid.is_some_and(|id| canonical_guid(g) == Some(id))
-                    }) || selector_guid
-                        .is_some_and(|g| canonical_guid(&row.process_instance_id) == Some(g))
-                        || pid.is_some_and(|v| v == p.pid);
-                if matches {
-                    included.insert(row.process_instance_id.clone(), true);
-                    seeds.push(row.process_instance_id.clone());
-                }
+            let instance_exact = !row.process_instance_id.is_empty()
+                && (row.process_instance_id == selector
+                    || selector_guid
+                        .is_some_and(|g| canonical_guid(&row.process_instance_id) == Some(g)));
+            let proc_matches = row.normalized.process.as_ref().is_some_and(|p| {
+                p.process_guid
+                    .as_deref()
+                    .is_some_and(|g| selector_guid.is_some_and(|id| canonical_guid(g) == Some(id)))
+                    || pid.is_some_and(|v| v == p.pid)
+            });
+            if instance_exact || proc_matches {
+                included.insert(row.process_instance_id.clone(), true);
+                seeds.push(row.process_instance_id.clone());
             }
         }
         if seeds.is_empty() {
@@ -1003,16 +1151,7 @@ impl RepositoryReader for JsonStore {
                 continue;
             }
             let n = &row.normalized;
-            let ev = TraceEvent {
-                event_id: n.event_id.clone(),
-                event_type: n.event_type.clone(),
-                source: n.source.clone(),
-                event_time: n.event_time,
-                process: n.process.clone(),
-                network: n.network.clone(),
-                risk_score: row.assessment.score,
-                severity: row.assessment.severity.clone(),
-            };
+            let ev = self.build_trace_event(row, with_raw);
             trace.events.push(ev.clone());
             if let Some(nw) = &n.network
                 && nw.protocol.eq_ignore_ascii_case("tcp")

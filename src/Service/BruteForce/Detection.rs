@@ -183,7 +183,7 @@ fn emit(
             "auth_password_spray" => "Distinct accounts failed authentication; password spraying is a hypothesis.",
             "auth_lockout_support" => "Account lockout supports observed repeated failures; cause remains unconfirmed.",
             _ => "Repeated failed logons observed; brute force is a hypothesis.",
-        }.into(), event_ids: ids.iter().take(255).chain(ids.last().filter(|_| ids.len() > 255)).cloned().collect() },
+        }.into(), event_ids: ids.iter().take(255).chain(ids.last().filter(|_| ids.len() > 255)).cloned().collect(), ..Default::default() },
         first_event: first.auth.timestamp, last_event: last.auth.timestamp,
         failure_count: evidence.iter().filter(|e| e.auth.event_code == 4625).count(),
         distinct_accounts: if rule=="auth_password_spray" { evidence.iter().map(|e| &e.account).collect::<BTreeSet<_>>().len() } else { 1 },

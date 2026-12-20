@@ -1,0 +1,27 @@
+{
+  "name": "aegispulse-engine",
+  "version": "1.0.2",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24.14.0 <25"
+  },
+  "bin": {
+    "aegispulse": "src/cli.mjs"
+  },
+  "files": [
+    "src",
+    "tools/receipt-audit.mjs",
+    "README.md"
+  ],
+  "scripts": {
+    "check": "node tools/verify.mjs",
+    "format:check": "biome format src test tools package.json biome.json",
+    "lint": "biome lint --error-on-warnings src test tools",
+    "test": "node --test test/engine.test.mjs test/remediation.test.mjs test/remediation-compat.test.mjs test/r2.test.mjs",
+    "build": "npm pack --offline --ignore-scripts"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "2.6.11"
+  }
+}

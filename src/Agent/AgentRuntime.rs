@@ -147,7 +147,7 @@ fn process_records(
 ) -> Result<(), String> {
     store.begin_event_batch()?;
     archive.begin_batch();
-    let result = process_records_inner(store, graph, archive, records, cfg, failures, stop);
+    let result = process_records_inner(store, graph, None, archive, records, cfg, failures, stop);
     archive.finish_batch();
     store.finish_event_batch()?;
     result
@@ -156,6 +156,7 @@ fn process_records(
 fn process_records_inner(
     store: &mut JsonStore,
     graph: &mut ProcessGraph,
+    mut engine: Option<&mut Risk::BehaviorEngine>,
     archive: &mut FileLogArchive,
     records: Vec<RawEnvelope>,
     cfg: &Config,
@@ -177,7 +178,7 @@ fn process_records_inner(
         if held.contains(&source) || !failures.eligible(&source) {
             continue;
         }
-        match ingest(store, graph, archive, raw, cfg) {
+        match ingest_with_engine(store, graph, engine.as_deref_mut(), archive, raw, cfg) {
             Ok(()) => {
                 succeeded.insert(source);
             }
@@ -207,9 +208,25 @@ fn process_records_inner(
 }
 
 #[cfg(windows)]
+#[cfg(test)]
 fn process_event_batches(
     store: &mut JsonStore,
     graph: &mut ProcessGraph,
+    archive: &mut FileLogArchive,
+    batches: Vec<crate::Collector::ChannelBatch>,
+    cfg: &Config,
+    failures: &mut ChannelFailures,
+    stop: &AtomicBool,
+) -> Result<(), String> {
+    process_event_batches_with_engine(store, graph, None, archive, batches, cfg, failures, stop)
+}
+
+#[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
+fn process_event_batches_with_engine(
+    store: &mut JsonStore,
+    graph: &mut ProcessGraph,
+    mut engine: Option<&mut Risk::BehaviorEngine>,
     archive: &mut FileLogArchive,
     batches: Vec<crate::Collector::ChannelBatch>,
     cfg: &Config,
@@ -227,7 +244,16 @@ fn process_event_batches(
                 let mut health = store.health(&batch.channel);
                 health.events_seen = health.events_seen.saturating_add(prefix.len() as u64);
                 store.save_health(health)?;
-                process_records_inner(store, graph, archive, prefix, cfg, failures, stop)?;
+                process_records_inner(
+                    store,
+                    graph,
+                    engine.as_deref_mut(),
+                    archive,
+                    prefix,
+                    cfg,
+                    failures,
+                    stop,
+                )?;
                 failures.reject(store, &batch.channel, error.code(), false)?;
                 continue;
             }
@@ -238,7 +264,16 @@ fn process_event_batches(
                 let mut health = store.health(&batch.channel);
                 health.events_seen = health.events_seen.saturating_add(records.len() as u64);
                 store.save_health(health)?;
-                process_records_inner(store, graph, archive, records, cfg, failures, stop)?;
+                process_records_inner(
+                    store,
+                    graph,
+                    engine.as_deref_mut(),
+                    archive,
+                    records,
+                    cfg,
+                    failures,
+                    stop,
+                )?;
                 if !stop.load(Ordering::Relaxed) && failures.eligible(&batch.channel) {
                     failures.recovered(store, &batch.channel)?;
                     let mut health = store.health(&batch.channel);
@@ -325,6 +360,9 @@ pub fn run_until(cfg: Config, stop: Arc<AtomicBool>) -> Result<(), String> {
         .unwrap_or_else(|_| "unknown".into());
     store.ensure_agent(&agent_id, &host)?;
     let mut graph = store.process_graph();
+    let rule_pack = cfg.load_rule_pack()?;
+    let mut engine = Risk::BehaviorEngine::new(rule_pack, std::process::id() as i64)?;
+    engine.warm_reload(store.analyzed_inputs(), &graph);
     #[cfg(windows)]
     let mut snapshots = SnapshotProgress::default();
     let mut failures = ChannelFailures::from_store(&store);
@@ -375,9 +413,10 @@ pub fn run_until(cfg: Config, stop: Arc<AtomicBool>) -> Result<(), String> {
                     matches!(&batch.records, Ok(records) if !records.is_empty()),
                 );
             }
-            process_event_batches(
+            process_event_batches_with_engine(
                 &mut store,
                 &mut graph,
+                Some(&mut engine),
                 &mut log_archive,
                 batches,
                 &cfg,
@@ -412,9 +451,10 @@ pub fn run_until(cfg: Config, stop: Arc<AtomicBool>) -> Result<(), String> {
                 } else {
                     None
                 };
-                snapshots.tick(
+                snapshots.tick_with_engine(
                     &mut store,
                     &mut graph,
+                    Some(&mut engine),
                     &mut log_archive,
                     fresh,
                     (&cfg, &stop),
@@ -462,6 +502,7 @@ impl SnapshotProgress {
             .iter()
             .any(|source| !self.pending.contains_key(*source) && failures.eligible(source))
     }
+    #[cfg(test)]
     fn tick(
         &mut self,
         store: &mut JsonStore,
@@ -471,9 +512,22 @@ impl SnapshotProgress {
         context: (&Config, &AtomicBool),
         failures: &mut ChannelFailures,
     ) -> Result<(), String> {
+        self.tick_with_engine(store, graph, None, archive, fresh, context, failures)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn tick_with_engine(
+        &mut self,
+        store: &mut JsonStore,
+        graph: &mut ProcessGraph,
+        engine: Option<&mut Risk::BehaviorEngine>,
+        archive: &mut FileLogArchive,
+        fresh: Option<crate::Collector::snapshot::SnapshotBatch>,
+        context: (&Config, &AtomicBool),
+        failures: &mut ChannelFailures,
+    ) -> Result<(), String> {
         store.begin_event_batch()?;
         archive.begin_batch();
-        let result = self.tick_inner(store, graph, archive, fresh, context, failures);
+        let result = self.tick_inner(store, graph, engine, archive, fresh, context, failures);
         archive.finish_batch();
         store.finish_event_batch()?;
         result
@@ -482,6 +536,7 @@ impl SnapshotProgress {
         &mut self,
         store: &mut JsonStore,
         graph: &mut ProcessGraph,
+        mut engine: Option<&mut Risk::BehaviorEngine>,
         archive: &mut FileLogArchive,
         fresh: Option<crate::Collector::snapshot::SnapshotBatch>,
         context: (&Config, &AtomicBool),
@@ -531,7 +586,14 @@ impl SnapshotProgress {
                 if turn_started.elapsed() >= Duration::from_millis(250) {
                     break;
                 }
-                match ingest(store, graph, archive, raw.clone(), cfg) {
+                match ingest_with_engine(
+                    store,
+                    graph,
+                    engine.as_deref_mut(),
+                    archive,
+                    raw.clone(),
+                    cfg,
+                ) {
                     Ok(()) => {
                         pending.records.pop_front();
                     }
@@ -566,6 +628,7 @@ impl SnapshotProgress {
     }
 }
 
+#[cfg(test)]
 fn ingest(
     store: &mut JsonStore,
     graph: &mut ProcessGraph,
@@ -573,7 +636,39 @@ fn ingest(
     raw: RawEnvelope,
     cfg: &Config,
 ) -> Result<(), IngestFailure> {
+    ingest_with_engine(store, graph, None, log_archive, raw, cfg)
+}
+
+fn transient_cmdline_for_analysis(raw: &RawEnvelope) -> Option<String> {
+    if let Some(xml) = raw.xml.as_deref()
+        && let Ok((_, data)) = crate::Normalize::parse_event_xml(xml)
+        && let Some(cmd) = data.get("CommandLine").filter(|s| !s.trim().is_empty())
+    {
+        return Some(crate::Privacy::redact(cmd).0);
+    }
+    raw.payload
+        .as_ref()
+        .and_then(|p| p.get("process"))
+        .and_then(|p| p.get("command_line"))
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(|cmd| crate::Privacy::redact(cmd).0)
+}
+
+fn ingest_with_engine(
+    store: &mut JsonStore,
+    graph: &mut ProcessGraph,
+    engine: Option<&mut Risk::BehaviorEngine>,
+    log_archive: &mut FileLogArchive,
+    raw: RawEnvelope,
+    cfg: &Config,
+) -> Result<(), IngestFailure> {
     store.writable().map_err(|_| IngestFailure::Storage)?;
+    let transient_cmd = if !cfg.collect_command_line && engine.is_some() {
+        transient_cmdline_for_analysis(&raw)
+    } else {
+        None
+    };
     // Validate/sanitize every carrier before graph state, archive writes or checkpoints.
     let mut n =
         crate::Normalize::normalize(&raw, cfg).map_err(|_| IngestFailure::PrivacyValidation)?;
@@ -585,7 +680,26 @@ fn ingest(
     if n.event_type.is_empty() {
         n.event_type = "event".into();
     }
-    let assessment = Risk::analyze(&n, &resolution.instance_id);
+    let (mut assessment, mut suspicious_mark, pending_delta) = if let Some(eng) = engine.as_deref()
+    {
+        let out =
+            eng.evaluate_readonly(&n, transient_cmd.as_deref(), &candidate_graph, &resolution);
+        (out.assessment, out.suspicious_mark, Some(out.delta))
+    } else {
+        (Risk::analyze(&n, &resolution.instance_id), None, None)
+    };
+    // When PBRA_COLLECT_CMDLINE=false, ensure zero verbatim command-line tokens
+    // persist in findings or Suspicious.log.
+    if !cfg.collect_command_line {
+        for finding in &mut assessment.findings {
+            finding.matched_flags.clear();
+        }
+        if let Some(mark) = suspicious_mark.as_mut() {
+            for rule in &mut mark.matched_rules {
+                rule.matched_flags.clear();
+            }
+        }
+    }
     let track_process = assessment.track && !resolution.instance_id.is_empty();
     let ip_key = n
         .network
@@ -635,6 +749,9 @@ fn ingest(
     } else {
         crate::Repository::LogArchive::append(log_archive, &input).is_ok()
     };
+    if archived && let Some(mark) = &suspicious_mark {
+        let _ = crate::Repository::LogArchive::append_suspicious(log_archive, mark);
+    }
     let checkpoint = if archived { checkpoint } else { None };
     let input_source = raw.source.clone();
     store
@@ -642,6 +759,9 @@ fn ingest(
         .map_err(|_| IngestFailure::Storage)?;
     if archived {
         *graph = candidate_graph;
+        if let (Some(eng), Some(delta)) = (engine, pending_delta) {
+            eng.commit(delta);
+        }
         let mut health = store.health(&input_source);
         health.committed_events = health
             .committed_events
@@ -1664,5 +1784,83 @@ mod privacy_tests {
             drop(store);
             fs::remove_dir_all(dir).unwrap();
         }
+    }
+
+    #[test]
+    fn phase5_behavior_engine_writes_suspicious_log_sidecar_index_and_respects_privacy() {
+        let dir = std::env::temp_dir().join(format!("crystal-phase5-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let mut cfg = test_config();
+        cfg.data_dir = dir.clone();
+        cfg.json_path = dir.join("pbra.json");
+        cfg.log_dir = dir.join("logs");
+        cfg.collect_command_line = false;
+
+        let control_dir = dir.join("archive-control");
+        let mut store = JsonStore::open_with_policy(&cfg.json_path, cfg.privacy_policy()).unwrap();
+        let mut archive = FileLogArchive::new(cfg.log_dir.clone(), vec![], 0)
+            .with_privacy_policy(cfg.privacy_policy())
+            .with_control_dir(control_dir.clone());
+        let mut graph = ProcessGraph::default();
+        let mut engine =
+            Risk::BehaviorEngine::new(Risk::RulePack::embedded_default().unwrap(), 999_999)
+                .unwrap();
+
+        let xml_proc = r#"<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event"><System><Provider Name="Microsoft-Windows-Sysmon"/><EventID>1</EventID><EventRecordID>501</EventRecordID><TimeCreated SystemTime="2026-12-11T01:00:00Z"/><Channel>Microsoft-Windows-Sysmon/Operational</Channel></System><EventData><Data Name="UtcTime">2026-12-11 01:00:00.000</Data><Data Name="ProcessGuid">{22222222-2222-2222-2222-222222222222}</Data><Data Name="ProcessId">4820</Data><Data Name="ParentProcessId">1200</Data><Data Name="Image">C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe</Data><Data Name="ParentImage">C:\Windows\explorer.exe</Data><Data Name="CommandLine">p^o^w^e^r^s^h^e^l^l -w h -ec SQBFAFgA --password=P5_SECRET_TOKEN</Data></EventData></Event>"#;
+        let raw = RawEnvelope {
+            event_id: "ev-p5-501".into(),
+            agent_id: "host-p5".into(),
+            source: "Microsoft-Windows-Sysmon/Operational".into(),
+            source_event_key: "Microsoft-Windows-Sysmon/Operational|501".into(),
+            event_time: chrono::DateTime::parse_from_rfc3339("2026-12-11T01:00:00Z")
+                .unwrap()
+                .with_timezone(&chrono::Utc),
+            observed_at: chrono::Utc::now(),
+            schema_version: 1,
+            kind: "winevent".into(),
+            xml: Some(xml_proc.into()),
+            ..Default::default()
+        };
+
+        ingest_with_engine(
+            &mut store,
+            &mut graph,
+            Some(&mut engine),
+            &mut archive,
+            raw,
+            &cfg,
+        )
+        .unwrap();
+
+        // Verify Suspicious.log was written with score, pid/ppid, lineage, and ZERO secret/cmdline leaks.
+        let susp_text = fs::read_to_string(cfg.log_dir.join("Suspicious.log")).unwrap();
+        assert_eq!(susp_text.lines().count(), 1);
+        assert!(!susp_text.contains("P5_SECRET_TOKEN"));
+        assert!(!susp_text.contains("SQBFAFgA"));
+        assert!(!susp_text.contains("score_scale"));
+
+        let marks = crate::Store::read_suspicious_marks(
+            std::slice::from_ref(&cfg.log_dir),
+            cfg.privacy_policy(),
+            4.0,
+            10,
+        )
+        .unwrap();
+        assert_eq!(marks.len(), 1);
+        assert!(marks[0].suspicious_behavior_score >= 6.0);
+        assert_eq!(marks[0].process.pid, 4820);
+        assert_eq!(marks[0].process.ppid, 1200);
+        assert!(!marks[0].lineage.is_empty());
+
+        // Verify O(1) sidecar reverse index lookup works for the archived Sysmon event.
+        let (hit, record) =
+            crate::Store::lookup_archived_record(&control_dir, "ev-p5-501", cfg.privacy_policy())
+                .unwrap()
+                .expect("reverse.idx must resolve archived event");
+        assert_eq!(hit.category, "Sysmon");
+        assert_eq!(record["event_id"], "ev-p5-501");
+
+        drop(store);
+        fs::remove_dir_all(dir).unwrap();
     }
 }
