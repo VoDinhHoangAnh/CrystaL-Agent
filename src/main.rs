@@ -12,12 +12,40 @@ fn main() {
 }
 
 fn entry() -> Result<(), Box<dyn Error>> {
-    let cfg = Config::Config::load()?;
     let mut args = env::args().skip(1);
     let Some(command) = args.next() else {
+        Config::Config::load()?;
         usage();
         return Ok(());
     };
+    if command == "inventory" {
+        const USAGE: &str =
+            "usage: crystal-agent inventory scan --output-dir <existing protected local directory>";
+        let (verb, flag, output, extra) = (args.next(), args.next(), args.next(), args.next());
+        #[cfg(windows)]
+        if verb.as_deref() == Some("qfe-worker") && flag.is_none() {
+            return Ok(crystal_agent::Inventory::qfe_worker()?);
+        }
+        if verb.as_deref() == Some("--help") && flag.is_none() {
+            println!("{USAGE}");
+            return Ok(());
+        }
+        let output = output
+            .filter(|_| {
+                verb.as_deref() == Some("scan")
+                    && flag.as_deref() == Some("--output-dir")
+                    && extra.is_none()
+            })
+            .ok_or(USAGE)?;
+        #[cfg(windows)]
+        return crystal_agent::Inventory::scan(&PathBuf::from(output));
+        #[cfg(not(windows))]
+        {
+            let _ = output;
+            return Err("inventory collection requires Windows".into());
+        }
+    }
+    let cfg = Config::Config::load()?;
     #[cfg(windows)]
     if command == "service" {
         return Service::run_service(cfg);
@@ -209,6 +237,6 @@ fn entry() -> Result<(), Box<dyn Error>> {
 
 fn usage() {
     println!(
-        "crystal-agent Rust commands:\n  run\n  status\n  auth-findings\n  validate-sources\n  process trace <PID|GUID|INSTANCE_ID> [--raw]\n  event show <event_id> [--raw] [--context <seconds>]\n  suspicious [--min-score <0..10>] [--limit <N>]\n  replay <file.xml|file.jsonl|dir>\n  replay-n20 [events.yaml] [baseline.jsonl] [replay.jsonl] [evidence_out.json]\n  review-n20 <evidence.json> [session_id]\n  install | uninstall | start | stop"
+        "crystal-agent Rust commands:\n  run\n  status\n  auth-findings\n  validate-sources\n  process trace <PID|GUID|INSTANCE_ID> [--raw]\n  event show <event_id> [--raw] [--context <seconds>]\n  suspicious [--min-score <0..10>] [--limit <N>]\n  replay <file.xml|file.jsonl|dir>\n  replay-n20 [events.yaml] [baseline.jsonl] [replay.jsonl] [evidence_out.json]\n  review-n20 <evidence.json> [session_id]\n  inventory scan --output-dir <directory>\n  install | uninstall | start | stop"
     );
 }

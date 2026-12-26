@@ -313,7 +313,7 @@ pub fn read_suspicious_marks(
             }
         }
     }
-    marks.sort_by(|a, b| b.event_time.cmp(&a.event_time));
+    marks.sort_by_key(|mark| std::cmp::Reverse(mark.event_time));
     if limit > 0 && marks.len() > limit {
         marks.truncate(limit);
     }
