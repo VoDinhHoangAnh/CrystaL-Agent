@@ -1,0 +1,4 @@
+{
+  "approval_reference": "",
+  "channels": [{ "channel": "ReplaceWithApprovedFixture/Operational", "event_ids": [1] }]
+}

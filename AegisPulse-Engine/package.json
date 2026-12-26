@@ -18,7 +18,7 @@
     "check": "node tools/verify.mjs",
     "format:check": "biome format src test tools package.json biome.json",
     "lint": "biome lint --error-on-warnings src test tools",
-    "test": "node --test test/engine.test.mjs test/remediation.test.mjs test/remediation-compat.test.mjs test/r2.test.mjs",
+    "test": "node --test test/engine.test.mjs test/remediation.test.mjs test/remediation-compat.test.mjs test/r2.test.mjs test/inventory.test.mjs",
     "build": "npm pack --offline --ignore-scripts"
   },
   "devDependencies": {

@@ -105,8 +105,13 @@ fn end_to_end_suspicious_mark_to_reverse_process_trace_and_raw_event_lookup() {
     drop(store);
 
     // 1. Read Suspicious.log and pick the highest-severity mark.
-    let marks =
-        read_suspicious_marks(&[cfg.log_dir.clone()], cfg.privacy_policy(), 4.0, 10).unwrap();
+    let marks = read_suspicious_marks(
+        std::slice::from_ref(&cfg.log_dir),
+        cfg.privacy_policy(),
+        4.0,
+        10,
+    )
+    .unwrap();
     assert!(!marks.is_empty());
     let top = &marks[0];
     assert!(top.suspicious_behavior_score >= 7.0);
