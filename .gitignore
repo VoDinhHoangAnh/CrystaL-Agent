@@ -53,6 +53,12 @@ Thumbs.db
 # Rust build output
 target/
 **/target/
+node_modules/
+*.inventory
+/Phase-2-*.zip
+
+!/lab/phase2/*.example.json
+!/lab/phase2/*.md
 
 # Temporary phase reports and benchmark outputs at repository root
 /R[0-9]*-*.txt
