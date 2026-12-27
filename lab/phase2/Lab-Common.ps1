@@ -28,12 +28,14 @@ function Get-Gate([string[]]$States) {
     return 'PASS'
 }
 
-function Start-LabProcess([string]$Program, [string[]]$Arguments, [string]$Output, [string]$ErrorOutput) {
+function Start-LabProcess([string]$Program, [string[]]$Arguments, [string]$Output, [string]$ErrorOutput,
+    [string]$WorkingDirectory = (Split-Path -Parent $Program)) {
     $quoted = foreach ($arg in $Arguments) {
         if ($arg.Contains('"') -or $arg.EndsWith('\')) { throw 'unsupported_process_argument' }
         '"' + $arg + '"'
     }
-    $process = Start-Process -FilePath $Program -ArgumentList $quoted -WindowStyle Hidden -PassThru -RedirectStandardOutput $Output -RedirectStandardError $ErrorOutput
+    if (!(Test-Path -LiteralPath $WorkingDirectory -PathType Container)) { throw 'process_working_directory_missing' }
+    $process = Start-Process -FilePath $Program -ArgumentList $quoted -WorkingDirectory $WorkingDirectory -WindowStyle Hidden -PassThru -RedirectStandardOutput $Output -RedirectStandardError $ErrorOutput
     $null = $process.Handle
     return $process
 }
@@ -46,14 +48,24 @@ function Start-InventoryScan([string]$Agent, [string]$Directory) {
 
 function Read-LabInventoryMetrics([string[]]$Lines) {
     $metrics = @($Lines | Where-Object { $_.StartsWith('phase2_inventory_metrics=') })
-    if ($metrics.Count -ne 1) { return @{ cpu_ms = $null; peak_bytes = $null } }
+    if ($metrics.Count -ne 1) {
+        return @{ cpu_ms = $null; peak_bytes = $null; qfe_failure_stage = $null; qfe_diagnostic_valid = $false }
+    }
     $sample = $metrics[0].Substring('phase2_inventory_metrics='.Length) | ConvertFrom-Json -AsHashtable
     $isNumber = { param($v) ($v -is [int] -or $v -is [long] -or $v -is [double]) -and [double]::IsFinite($v) }
     $cpu = if ((& $isNumber $sample['cpu_ms']) -and (& $isNumber $sample['qfe_cpu_ms']) -and
         $sample['qfe_cpu_ms'] -ge 0 -and $sample['cpu_ms'] -ge $sample['qfe_cpu_ms']) { $sample['cpu_ms'] }
     $peak = if ((& $isNumber $sample['peak_bytes']) -and (& $isNumber $sample['qfe_peak_bytes']) -and
         $sample['qfe_peak_bytes'] -gt 0 -and $sample['peak_bytes'] -ge $sample['qfe_peak_bytes']) { $sample['peak_bytes'] }
-    return @{ cpu_ms = $cpu; peak_bytes = $peak }
+    $validStages = @('com_initialization','wmi_locator_create','wmi_connect','proxy_security','wmi_query',
+        'wmi_enumeration','wmi_enumeration_timeout','record_limit','worker_launch','worker_job','worker_reader',
+        'worker_deadline','worker_exit','worker_output','worker_cleanup')
+    $hasStage = $sample.ContainsKey('qfe_failure_stage')
+    $stage = $sample['qfe_failure_stage']
+    $stageValid = $hasStage -and $null -ne $cpu -and $null -ne $peak -and
+        ($null -eq $stage -or ($stage -is [string] -and $stage -cin $validStages))
+    return @{ cpu_ms = $(if ($stageValid) { $cpu }); peak_bytes = $(if ($stageValid) { $peak })
+        qfe_failure_stage = $stage; qfe_diagnostic_valid = $stageValid }
 }
 
 function Complete-InventoryScan($Scan, [switch]$DeferContractValidation) {
@@ -91,10 +103,12 @@ function Complete-InventoryScan($Scan, [switch]$DeferContractValidation) {
             cpu = if ($null -eq $cpu -or $cpu -lt 0) { 'HOLD' } elseif ($cpu -le 5000) { 'PASS' } else { 'FAIL' }
             working_set = if ($null -eq $peak -or $peak -le 0) { 'HOLD' } elseif ($peak -le 192MB) { 'PASS' } else { 'FAIL' }
             export_bytes = 'PASS'
+            qfe_diagnostic = if ($measured.qfe_diagnostic_valid) { 'PASS' } else { 'HOLD' }
         }
         $Scan.finished = @{
             status = (Get-Gate @($gates.Values)); gates = $gates; export = $export; snapshot_id = $summary.snapshot_id
             process_ms = $Scan.time.Elapsed.TotalMilliseconds; cpu_ms = $cpu; peak_bytes = $peak; bytes = $bytes
+            qfe_failure_stage = $measured.qfe_failure_stage
         }
         return $Scan.finished
     }

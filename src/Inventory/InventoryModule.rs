@@ -359,6 +359,7 @@ fn write_snapshot(directory: &Path, snapshot: &Snapshot) -> io::Result<String> {
 fn publish_with_summary(
     directory: &Path,
     snapshot: &Snapshot,
+    qfe_failure_stage: Option<&str>,
     mut stdout: impl Write,
 ) -> io::Result<()> {
     let filename = write_snapshot(directory, snapshot)?;
@@ -370,7 +371,8 @@ fn publish_with_summary(
             "snapshot_id": snapshot.snapshot_id,
             "complete": snapshot.complete,
             "software": snapshot.software.len(),
-            "updates": snapshot.updates.len()
+            "updates": snapshot.updates.len(),
+            "qfe_failure_stage": qfe_failure_stage
         })
     )
 }
@@ -410,7 +412,12 @@ pub fn scan_with_qfe_metrics(directory: &Path) -> Result<QfeMetrics, Box<dyn std
         updates,
         unresolved,
     };
-    publish_with_summary(&directory, &snapshot, io::stdout().lock())?;
+    publish_with_summary(
+        &directory,
+        &snapshot,
+        qfe_metrics.failure_stage.as_deref(),
+        io::stdout().lock(),
+    )?;
     Ok(qfe_metrics)
 }
 
@@ -574,20 +581,22 @@ mod tests {
         fs::create_dir(&temp).unwrap();
         let mut appx = Source::new("appx_msix", None);
         appx.status = "unsupported";
+        let mut qfe = Source::new("windows_qfe", None);
+        qfe.failed("qfe_timeout");
         let snapshot = Snapshot {
             schema_version: 3,
             agent_id: "synthetic-cli-fixture".into(),
             snapshot_id: Uuid::new_v4(),
             started_at: "2026-01-01T00:00:00.000000000Z".into(),
             ended_at: "2026-01-01T00:00:01.000000000Z".into(),
-            complete: true,
+            complete: false,
             sources: vec![
                 Source::new("windows_os", None),
                 Source::new("registry_machine_32", None),
                 Source::new("registry_machine_64", None),
                 Source::new("registry_user", Some("a".repeat(64))),
                 appx,
-                Source::new("windows_qfe", None),
+                qfe,
             ],
             os: Os {
                 edition: Some("Synthetic".into()),
@@ -607,14 +616,21 @@ mod tests {
             unresolved: vec![],
         };
         let mut stdout = Vec::new();
-        publish_with_summary(&temp, &snapshot, &mut stdout).unwrap();
+        publish_with_summary(
+            &temp,
+            &snapshot,
+            Some("wmi_enumeration_timeout"),
+            &mut stdout,
+        )
+        .unwrap();
         let filename = format!("{}.inventory", snapshot.snapshot_id);
         let summary: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
         assert_eq!(summary["file"].as_str(), Some(filename.as_str()));
         assert_eq!(summary["snapshot_id"], snapshot.snapshot_id.to_string());
-        assert_eq!(summary["complete"], true);
+        assert_eq!(summary["complete"], false);
         assert_eq!(summary["software"], 0);
         assert_eq!(summary["updates"], 1);
+        assert_eq!(summary["qfe_failure_stage"], "wmi_enumeration_timeout");
         assert_eq!(stdout.iter().filter(|byte| **byte == b'\n').count(), 1);
         let path = temp.join(&filename);
         assert!(path.is_file());

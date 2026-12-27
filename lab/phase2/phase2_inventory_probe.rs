@@ -20,7 +20,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let peak_bytes = own["peak_bytes"].as_u64().zip(qfe.peak_bytes).map(|(a, b)| a + b as u64);
     println!("phase2_inventory_metrics={}", serde_json::json!({
         "cpu_ms": cpu_ms, "peak_bytes": peak_bytes, "qfe_cpu_ms": qfe.cpu_ms,
-        "qfe_peak_bytes": qfe.peak_bytes
+        "qfe_peak_bytes": qfe.peak_bytes, "qfe_failure_stage": qfe.failure_stage
     }));
     Ok(())
 }

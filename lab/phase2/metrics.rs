@@ -28,7 +28,10 @@ unsafe extern "system" {
 
 pub fn read() -> Value {
     let size = size_of::<Counters>() as u32;
-    let mut memory = Counters { size, ..Counters::default() };
+    let mut memory = Counters {
+        size,
+        ..Counters::default()
+    };
     let mut times = [FILETIME::default(); 4];
     // SAFETY: the process pseudo-handle and all output buffers match the Windows ABI.
     let (memory_ok, cpu_ok) = unsafe {
@@ -39,7 +42,8 @@ pub fn read() -> Value {
             GetProcessTimes(handle, created, exited, kernel, user) != 0,
         )
     };
-    let ticks = |time: FILETIME| (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime);
+    let ticks =
+        |time: FILETIME| (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime);
     json!({
         "cpu_ms": cpu_ok.then(|| (ticks(times[2]) + ticks(times[3])) as f64 / 10_000.0),
         "peak_bytes": memory_ok.then_some(memory.peak)
