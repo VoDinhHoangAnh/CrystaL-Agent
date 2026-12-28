@@ -147,7 +147,7 @@ fn process_records(
 ) -> Result<(), String> {
     store.begin_event_batch()?;
     archive.begin_batch();
-    let result = process_records_inner(store, graph, None, archive, records, cfg, failures, stop);
+    let result = process_records_inner(store, graph, None, archive, records, (cfg, stop, failures));
     archive.finish_batch();
     store.finish_event_batch()?;
     result
@@ -159,10 +159,9 @@ fn process_records_inner(
     mut engine: Option<&mut Risk::BehaviorEngine>,
     archive: &mut FileLogArchive,
     records: Vec<RawEnvelope>,
-    cfg: &Config,
-    failures: &mut ChannelFailures,
-    stop: &AtomicBool,
+    context: (&Config, &AtomicBool, &mut ChannelFailures),
 ) -> Result<(), String> {
+    let (cfg, stop, failures) = context;
     let mut held = HashSet::new();
     let mut succeeded = HashSet::new();
     for raw in records {
@@ -250,9 +249,7 @@ fn process_event_batches_with_engine(
                     engine.as_deref_mut(),
                     archive,
                     prefix,
-                    cfg,
-                    failures,
-                    stop,
+                    (cfg, stop, failures),
                 )?;
                 failures.reject(store, &batch.channel, error.code(), false)?;
                 continue;
@@ -270,9 +267,7 @@ fn process_event_batches_with_engine(
                     engine.as_deref_mut(),
                     archive,
                     records,
-                    cfg,
-                    failures,
-                    stop,
+                    (cfg, stop, failures),
                 )?;
                 if !stop.load(Ordering::Relaxed) && failures.eligible(&batch.channel) {
                     failures.recovered(store, &batch.channel)?;
@@ -527,7 +522,8 @@ impl SnapshotProgress {
     ) -> Result<(), String> {
         store.begin_event_batch()?;
         archive.begin_batch();
-        let result = self.tick_inner(store, graph, engine, archive, fresh, context, failures);
+        let (cfg, stop) = context;
+        let result = self.tick_inner(store, graph, engine, archive, fresh, (cfg, stop, failures));
         archive.finish_batch();
         store.finish_event_batch()?;
         result
@@ -539,10 +535,9 @@ impl SnapshotProgress {
         mut engine: Option<&mut Risk::BehaviorEngine>,
         archive: &mut FileLogArchive,
         fresh: Option<crate::Collector::snapshot::SnapshotBatch>,
-        context: (&Config, &AtomicBool),
-        failures: &mut ChannelFailures,
+        context: (&Config, &AtomicBool, &mut ChannelFailures),
     ) -> Result<(), String> {
-        let (cfg, stop) = context;
+        let (cfg, stop, failures) = context;
         store.writable()?;
         if let Some(batch) = fresh {
             failures.recovered(store, "snapshot")?;
@@ -814,6 +809,84 @@ pub fn status(cfg: &Config) -> Result<(), Box<dyn Error>> {
 mod privacy_tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn cancelled_event_batch_leaves_checkpoint_for_retry() {
+        let cfg = test_config();
+        let mut store = JsonStore::open(&cfg.json_path).unwrap();
+        let mut archive = FileLogArchive::new(cfg.log_dir.clone(), vec![], 0);
+        let mut graph = ProcessGraph::default();
+        let mut failures = ChannelFailures::default();
+        let stop = AtomicBool::new(true);
+        for expected in [0, 1] {
+            process_records(
+                &mut store,
+                &mut graph,
+                &mut archive,
+                vec![event("Sysmon", 1)],
+                &cfg,
+                &mut failures,
+                &stop,
+            )
+            .unwrap();
+            assert_eq!(store.checkpoint("Sysmon"), expected);
+            stop.store(false, Ordering::Relaxed);
+        }
+        assert_eq!(
+            fs::read_to_string(cfg.log_dir.join("Sysmon.log"))
+                .unwrap()
+                .lines()
+                .count(),
+            1
+        );
+        drop(store);
+        fs::remove_dir_all(cfg.data_dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cancelled_snapshot_tick_retains_pending_until_retry() {
+        let cfg = test_config();
+        let mut store = JsonStore::open(&cfg.json_path).unwrap();
+        let mut archive = FileLogArchive::new(cfg.log_dir.clone(), vec![], 0);
+        let mut graph = ProcessGraph::default();
+        let mut failures = ChannelFailures::default();
+        let stop = AtomicBool::new(true);
+        let mut progress = SnapshotProgress::default();
+        let process = json!({"ProcessId":42,"CreationTime":"2026-11-29T00:00:00Z"});
+        let fixture = json!({"processes":[process.clone()],"processes_after":[process],"tcp":[]});
+        let fresh = progress
+            .state
+            .prepare(&fixture, "test", chrono::Utc::now(), false)
+            .unwrap();
+        progress
+            .tick(
+                &mut store,
+                &mut graph,
+                &mut archive,
+                Some(fresh),
+                (&cfg, &stop),
+                &mut failures,
+            )
+            .unwrap();
+        assert_eq!(progress.pending["snapshot.process"].records.len(), 1);
+        assert_eq!(store.health("snapshot.process").committed_events, 0);
+        stop.store(false, Ordering::Relaxed);
+        progress
+            .tick(
+                &mut store,
+                &mut graph,
+                &mut archive,
+                None,
+                (&cfg, &stop),
+                &mut failures,
+            )
+            .unwrap();
+        assert!(progress.pending.is_empty());
+        assert_eq!(store.health("snapshot.process").committed_events, 1);
+        drop(store);
+        fs::remove_dir_all(cfg.data_dir).unwrap();
+    }
 
     #[test]
     fn r5_archive_ack_failure_holds_checkpoint_and_replay_is_single_record() {

@@ -2,6 +2,7 @@
 import { parseArgs } from 'node:util';
 import { correlations } from './correlation.mjs';
 import { errorCode, importFile } from './ingest.mjs';
+import { runInventory } from './inventory-cli.mjs';
 import { acknowledgeRecovery } from './recovery.mjs';
 import {
   health,
@@ -17,7 +18,8 @@ import { requireValue } from './validation.mjs';
 
 const usage =
   'Usage: node src/cli.mjs <init|import|status|outcomes|events|findings|evidence|' +
-  'correlations|stats|health|recover> --db <path> [options]';
+  'correlations|stats|health|recover> --db <path> [options]\n' +
+  '       node src/cli.mjs inventory --help';
 const commands = {
   init: [],
   import: ['input', 'format'],
@@ -53,6 +55,7 @@ function number(value) {
 
 function run(args) {
   const [command, ...argv] = args;
+  if (command === 'inventory') return runInventory(argv);
   if (
     !command ||
     command === '--help' ||

@@ -1,0 +1,6 @@
+{
+  "approval_reference": "",
+  "approved_artifact_sha256": [],
+  "before": { "source": "registry_user", "key": "", "name": "", "publisher": "", "version": "" },
+  "after": { "source": "registry_user", "key": "", "name": "", "publisher": "", "version": "" }
+}

@@ -87,10 +87,8 @@ fn strip_comment(line: &str, line_number: usize) -> Result<&str, String> {
             match b {
                 b'\'' => in_single = true,
                 b'"' => in_double = true,
-                b'#' => {
-                    if i == 0 || bytes[i - 1].is_ascii_whitespace() {
-                        return Ok(&line[..i]);
-                    }
+                b'#' if i == 0 || bytes[i - 1].is_ascii_whitespace() => {
+                    return Ok(&line[..i]);
                 }
                 _ => {}
             }

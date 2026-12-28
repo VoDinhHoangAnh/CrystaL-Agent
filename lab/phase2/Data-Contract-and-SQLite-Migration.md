@@ -1,0 +1,24 @@
+# Inventory v3 and SQLite migration
+
+## Snapshot wire contract
+
+The envelope stays CRYSTAL-INVENTORY/1 with a lowercase SHA-256 digest of the following UTF-8 JSON payload and a trailing LF. The 16 MiB bound, atomic write/flush/publication, UUID v4 basename, Agent ID and CLI summary filename string remain compatible. Every v3 snapshot contains unresolved as an array and a windows_qfe source. V1 and v2 continue to require their historical strict shapes and retain their canonical fingerprints. Product/package identities use the v2 algorithm for v3.
+
+| V3 member | Interpretation |
+| --- | --- |
+| sources[].status | Existing complete, partial, failed, unsupported and not_applicable states. A Registry view with any unresolved observation is partial. An empty, successfully exhausted QFE source is complete. |
+| sources[].enumeration | Registry-only complete, partial, failed, resource_limited or not_applicable. Null for OS, QFE and AppX/MSIX. Complete means enumeration ended normally and the root stamp and count agreed, with no invalid locator or duplicate slot. Individual metadata can remain unreadable. |
+| unresolved[] | A Registry-only observation with source, user_context, locator_id, slot_id and reason. Reasons are missing_display_name, metadata_unreadable, registration_changed or duplicate_slot. Slots are disjoint from the identified software array. No raw key, product details or synthetic identity is stored. |
+| updates[] | Existing source, kb and classification shape. The windows_qfe source identifies native QFE provenance and always uses unknown classification. Registry evidence retains its old criteria and classification. A KB can appear in both sources. |
+
+The 2,048 record cap is per Registry or QFE source. Registry source errors distinguish time and record limits, values over the bound, permissions, metadata and instability. An absent Registry root remains a failed source under the previous rules. AppX/MSIX is unsupported, 64-bit Registry can be not_applicable on x86, and user coverage is the current token only. Portable software and other user profiles are outside this inventory. QFE may report unsupported for an unavailable local namespace or class, failed for connection/query/permission failure without observations, and partial when valid or invalid rows preceded an interruption. verified_empty is a lab assessment requiring two independently successful matching empty reference results. Zero rows from a failed or unsupported query carry no absence evidence.
+
+Source summaries and unresolved counts appear in inventory history and health. Use inventory unresolved --db <inventory-db> --agent <id> [--snapshot <id>] [--limit <1..500>] [--after <slot>] for per-slot diagnostics, and inventory updates to inspect provenance. History for older snapshots has no unresolved count because the older format never represented it.
+
+## Database v1 to v2
+
+Inventory keeps its own application_id 1128877654. SQLite v2 adds the STRICT, WITHOUT ROWID inventory_unresolved table and sets PRAGMA user_version to 2 in a single IMMEDIATE transaction. Its foreign key scopes each observation to the existing Agent, snapshot order and source row. The four pre-existing tables, keys, data bytes and fingerprints are preserved. New databases apply both schema steps in the same initialization transaction. Read-only commands open a v1 database without modifying it. The first writable inventory init or import applies the migration. A failed DDL operation rolls back the migration. Snapshot data, source states, packages, QFE and Registry evidence, and unresolved observations import together in a separate atomic transaction. An import conflict cannot partially change snapshot data. The agent observation cap covers unresolved rows as well.
+
+On the approved lab, stop Inventory writers and take a consistent SQLite backup before invoking the new writable CLI. With the DB closed and no hot journal or WAL, copy the database to a protected sibling backup. If a writer is active or sidecars exist, use SQLite backup facilities instead of copying the main file independently. Verify the backup with inventory health and record its SHA-256. Continue with init on the candidate DB or an approved import, then run health and replay a known legacy snapshot. A prior binary can open the pre-migration backup. Restoring it discards later writes, so retain the migrated database and exports for replay. Inventory and Phase 1 telemetry have different SQLite application IDs. No telemetry database migration occurs.
+
+An unresolved slot never enters the package query or supplies a package ID. Earlier positive observations can remain visible with presence unknown. The previous complete-source and non-overlap rules continue to govern removal. Source enumeration completeness by itself is not removal evidence.

@@ -10,6 +10,9 @@ pub mod Config;
 pub mod Controller;
 #[path = "Dto/DtoModule.rs"]
 pub mod Dto;
+#[cfg(windows)]
+#[path = "Inventory/InventoryModule.rs"]
+pub mod Inventory;
 #[path = "Model/ModelModule.rs"]
 pub mod Model;
 #[path = "Normalize/NormalizeModule.rs"]

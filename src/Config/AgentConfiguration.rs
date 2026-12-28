@@ -66,10 +66,7 @@ impl Config {
         } else {
             crate::Risk::RulePack::embedded_default()?;
         }
-        let data_dir = match env::var_os("PBRA_DATA_DIR").filter(|value| !value.is_empty()) {
-            Some(path) => PathBuf::from(path),
-            None => default_data_dir()?,
-        };
+        let data_dir = configured_data_dir()?;
         let json_path = data_dir.join("pbra.json");
         let log_dir = env::var_os("PBRA_LOG_DIR")
             .filter(|value| !value.is_empty())
@@ -104,7 +101,20 @@ impl Config {
     }
 }
 
-fn default_data_dir() -> Result<PathBuf, Box<dyn Error>> {
+#[cfg(windows)]
+pub(crate) fn inventory_data_dir() -> std::io::Result<PathBuf> {
+    load_dotenv();
+    configured_data_dir()
+}
+
+fn configured_data_dir() -> std::io::Result<PathBuf> {
+    match env::var_os("PBRA_DATA_DIR").filter(|value| !value.is_empty()) {
+        Some(path) => Ok(PathBuf::from(path)),
+        None => default_data_dir(),
+    }
+}
+
+fn default_data_dir() -> std::io::Result<PathBuf> {
     #[cfg(windows)]
     {
         let program_data = env::var_os("ProgramData").ok_or_else(|| {
