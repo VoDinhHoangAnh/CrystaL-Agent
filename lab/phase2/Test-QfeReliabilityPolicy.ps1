@@ -4,9 +4,16 @@
 function Assert([bool]$Condition, [string]$Case) { if (!$Condition) { throw "qfe_reliability_assertion_failed:$Case" } }
 $tokens = $null
 $parseErrors = $null
-[System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot 'Qfe-Reliability-Samples.ps1'),
+$samplePath = Join-Path $PSScriptRoot 'Qfe-Reliability-Samples.ps1'
+[System.Management.Automation.Language.Parser]::ParseFile($samplePath,
     [ref]$tokens, [ref]$parseErrors) | Out-Null
 Assert ($parseErrors.Count -eq 0) 'sample_harness_syntax'
+$importsDiagnostics = @($tokens | Where-Object { $_.Kind -eq 'StringLiteral' -and $_.Text.Trim("'") -ceq 'Runtime-Diagnostics.ps1' })
+Assert ($importsDiagnostics.Count -eq 1) 'qfe_harness_imports_runtime_diagnostics'
+. (Join-Path $PSScriptRoot 'Runtime-Diagnostics.ps1')
+$classified = Get-BenchmarkFailureCode ([System.Management.Automation.ErrorRecord]::new(
+    [InvalidOperationException]::new('runtime_watchdog'), 'runtime_watchdog', [Management.Automation.ErrorCategory]::OperationStopped, $null))
+Assert ($classified -ceq 'runtime_watchdog') 'qfe_harness_failure_classifier_available'
 $expected = @('KB12345','KB23456','KB34567')
 $source = @{ id='windows_qfe'; status='complete'; errors=@{} }
 $snapshot = @{ sources=@($source); updates=@(
@@ -29,4 +36,4 @@ Assert ((Get-QfeReliabilitySample $partial $validation $metrics $expected 1000 1
 Assert ((Get-QfeReliabilitySample $snapshot $validation $metrics $expected 15001 15001 5001 201326593 16777217).verdict -ceq 'FAIL') 'resource limits remain enforced'
 $missingDiagnostic = @{qfe_diagnostic_valid=$false;qfe_failure_stage=$null}
 Assert ((Get-QfeReliabilitySample $snapshot $validation $missingDiagnostic $expected 1000 1200 400 5000000 10000).verdict -ceq 'HOLD') 'missing diagnostic cannot pass'
-Write-Output '9 QFE reliability policy and syntax assertions passed (synthetic inputs only)'
+Write-Output '11 QFE reliability policy, import, and syntax assertions passed (synthetic inputs only)'

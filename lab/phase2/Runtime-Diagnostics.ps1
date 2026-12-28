@@ -10,7 +10,7 @@ function Get-BenchmarkProvider([string]$Channel, [int]$Id) {
 }
 
 function Assert-BenchmarkAgentIdle {
-    $names = @('crystal-agent','phase2_runtime_probe','phase2_inventory_probe','phase2_recovery_diagnostic_probe')
+    $names = @('crystal-agent','phase2_runtime_probe','phase2_inventory_probe','phase2_recovery_diagnostic_probe','phase2_native_acceptance_probe')
     if (Get-Process -ErrorAction Stop | Where-Object ProcessName -In $names) {
         throw 'other_agent_process'
     }
@@ -43,12 +43,55 @@ function Get-BenchmarkFailureCode($ErrorRecord) {
     $allowed = @('invalid_fixture_manifest','invalid_fixture_selector','fixture_xml_limit','fixture_record_count',
         'fixture_record_id_duplicate','fixture_unsupported_event','fixture_provider_mismatch','fixture_event_time_invalid',
         'fixture_changed','approved_subset_changed','additional_matching_records','fixture_retention_insufficient','other_agent_process','other_agent_service','agent_service_state_unavailable',
+        'native_selector_count_invalid','native_selector_invalid','native_selector_unsupported','native_channel_duplicate',
+        'native_run_root_exists_preserve_evidence','approved_state_missing','approved_state_reparse_point','runtime_state_copy_missing',
+        'native_checkpoint_seed_required','native_retention_gap','native_source_metadata_unavailable','native_source_metadata_invalid',
+        'native_source_metadata_incomplete','native_source_high_water_unavailable','native_source_path_unavailable','native_source_path_unexpanded','native_source_path_invalid','native_source_disabled','native_executable_path_mismatch',
+        'native_state_copy_integrity_mismatch','native_initial_record_duplicate','native_initial_record_missing','native_initial_record_modified',
+        'native_state_path_invalid','native_state_path_not_fresh','native_state_path_unavailable',
+        'native_archive_ownership_invalid','native_archive_ownership_missing','native_archive_ownership_changed',
+        'native_restart_checkpoint_regression','native_restart_cursor_invalid',
+        'native_historical_c3_changed','preparation_artifact_missing','native_regression_timeout','native_regression_gate_failed',
+        'native_seed_summary_invalid','native_seed_replay_evidence_rejected','native_seed_checkpoint_evidence_missing',
+        'native_seed_checkpoint_evidence_invalid','native_seed_receipt_timeout','native_seed_receipt_audit_invalid',
+        'native_seed_receipt_audit_failed','native_retention_authorization_invalid','native_retention_authorization_exceeded',
+        'native_event_time_in_future','native_event_time_invalid','native_target_record_invalid','native_source_checkpoint_ahead',
+        'native_checkpoint_overshoot_unverified','native_checkpoint_window_invalid','native_query_timeout','native_query_access_denied','native_source_query_timeout',
+        'native_source_access_denied','native_source_metadata_timeout','native_child_start_failed','native_child_output_limit',
+        'native_receipt_timeout','native_output_acl_not_private','native_probe_timeout','native_privacy_hash_timeout',
+        'native_probe_artifact_changed','native_boundary_or_probe_changed',
+        'native_approved_live_seed_not_found','native_operator_authorization_not_given',
+        'native_operator_authorization_invalid','native_child_result_invalid','native_child_timeout',
+        'native_seed_summary_invalid','native_seed_result_invalid','native_seed_gate_invalid','native_seed_cursor_invalid','native_seed_state_changed',
+        'native_seed_manifest_hash_invalid',
+        'artifact_manifest_file_set_mismatch',
+        'native_summary_missing','native_acceptance_not_pass','native_summary_exit_mismatch','wrong_vm','powershell_version','node_version',
+        'preparation_manifest_invalid','preparation_checksum_mismatch','approved_manifest_hash_mismatch',
+        'native_interval_invalid','native_query_failed','native_interval_resource_limit','native_query_identity_invalid',
+        'native_query_record_type_invalid','native_query_record_keys_invalid','native_query_record_missing_key',
+        'native_provider_mismatch','native_event_identity_mismatch','native_duplicate_record_id','native_probe_summary_missing',
+        'native_privacy_hash_failed',
+        'native_checkpoint_invalid','native_xml_invalid','native_event_identity_missing','native_event_identity_invalid',
+        'native_store_key_invalid','native_state_resource_limit',
+        'native_probe_not_pass','native_checkpoint_regression','native_source_generation_changed','native_retention_gap',
+        'native_current_run_query_missing','native_raw_interval_mismatch','native_normalized_interval_mismatch',
+        'native_archive_resource_limit','native_archive_record_invalid','native_archive_interval_mismatch',
+        'native_archive_pending','native_receipt_audit_failed','native_positive_event_observation_missing',
         'artifact_hash_mismatch','invalid_diagnostic_probe_arguments','runtime_watchdog','collector_runtime_exit','recovery_watchdog','recovery_runtime_exit',
         'probe_summary_missing','fixture_archive_limit','inventory_gate_protocol_error','inventory_gate_protocol_mismatch')
     $reason = $ErrorRecord.Exception.Message
     if ($reason -cin $allowed) { return $reason }
     # Native descriptions and PowerShell messages may contain host data.
     return 'stage_exception'
+}
+
+function Get-BenchmarkSafeExceptionDiagnostic($ErrorRecord,[string]$Stage) {
+    $scriptName = $null
+    if ($ErrorRecord.InvocationInfo.ScriptName) { $scriptName = [IO.Path]::GetFileName($ErrorRecord.InvocationInfo.ScriptName) }
+    return @{stage=$Stage;exception_type=$ErrorRecord.Exception.GetType().FullName
+        error_id=[string]$ErrorRecord.FullyQualifiedErrorId
+        source_line=[int]$ErrorRecord.InvocationInfo.ScriptLineNumber
+        source_file=$scriptName}
 }
 
 function Get-BenchmarkCollectorDiagnostic([string]$Id, $Health) {

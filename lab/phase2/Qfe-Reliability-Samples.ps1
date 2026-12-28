@@ -14,6 +14,7 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'Lab-Common.ps1')
+. (Join-Path $PSScriptRoot 'Runtime-Diagnostics.ps1')
 . (Join-Path $PSScriptRoot 'Qfe-Reliability-Policy.ps1')
 
 if (!$LabApproved) { Write-Output '{"verdict":"HOLD","reason":"lab_approval_required"}'; exit 2 }
