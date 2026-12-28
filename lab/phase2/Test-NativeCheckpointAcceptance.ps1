@@ -97,7 +97,8 @@ Assert ($operatorText.Contains('Test-NativeCheckpointAcceptance.ps1') -and
     $operatorText.Contains('native_regression_gate_failed') -and
     $operatorText.Contains('native_child_timeout') -and
     $operatorText.Contains('New-NativeChildRunnerResult')) 'operator_runs_bounded_full_regression_gate_before_live'
-Assert ($operatorText.Contains('Get-NativeWorkloadAssessment') -and $operatorText.Contains('read_only_workload_preflight')) 'operator_runs_read_only_workload_retention_preflight'
+Assert ($operatorText.Contains('Get-NativeWorkloadAssessment') -and
+    $operatorText.Contains("'read-only-workload-preflight.json'")) 'operator_runs_read_only_workload_retention_preflight'
 Assert ($operatorText.Contains('abc-a75de9306cad4abb8430270e996e0354') -and $operatorText.Contains('28583eb1c843c6f281230f29c6ecf2a62a021f212ff27c64797f45b1d2c38eca')) 'operator_pins_exact_c3_and_manifest'
 Assert ($operatorText.Contains('finally {') -and $operatorText.Contains('Assert-NativeStateManifestContinuity')) 'operator_checks_history_after_failed_or_successful_child'
 Assert ($operatorText.Contains('Assert-NativeFreshStateDirectory') -and !$operatorText.Contains('Copy-NativeStateSafely')) 'operator_creates_fresh_state_at_final_path'
