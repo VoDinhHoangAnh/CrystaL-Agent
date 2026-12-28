@@ -1,6 +1,6 @@
 # Phase 2 runtime replay and live acceptance runbook
 
-**Verdict: HOLD.** Historical A-2 recovery FAIL and historical A/B/C FAIL remain unchanged. Offline replay can evaluate deterministic runtime/performance behavior; it cannot replace native Windows Event Log acceptance.
+**Phase 2 final verdict: PASS.** Historical A-2 recovery FAIL and original A/B/C FAIL remain unchanged. Offline replay evaluates deterministic runtime/performance behavior; it does not replace native Windows Event Log acceptance.
 
 ## Reviewed identities and artifact hashes
 
@@ -166,3 +166,9 @@ The live acceptance criteria remain unchanged pending independent approval. A st
 ## Operator execution status
 
 No Windows live command was executed during this preparation. The development host did not have the prior VM folder mounted. The final synthetic smoke used one synthetic System Event 7036 record only, in isolated replay directories; no real Security event payload was read. A/B/C with the accepted inventory input set, native Windows collection, native recovery, and the live observation policy remain unexecuted. Preserve the original A-2 and A/B/C FAIL results.
+
+## Historical A-2 recovery diagnostic limits
+
+The separate diagnostic plan was a one-attempt investigation only and could never qualify as an A/B/C acceptance sample. It required a stable approved fixture, fresh isolated state, and preservation of original results. A preflight hold or non-recurrence ended that diagnostic without retrying until PASS. The initial recovery probe's roughly three-second observation could stop before the production collector's roughly 30-second retry schedule; any extended observation had to leave production retry behavior unchanged and still could not rewrite the historical A-2 verdict. The available A-2 evidence did not establish whether the failure was a transient native query error, shutdown overlap, source identity problem, retry scheduling issue, or recovery/storage defect. The causal finding remains inconclusive.
+
+The checkpoint-bounded native acceptance procedure and final outcome are documented separately in `Phase-2-Final-Native-Acceptance-Runbook.md` and `Phase-2-Final-Acceptance-Report.md`. Those records include the successful R4.3 native sample; this historical diagnostic discussion does not request a rerun.

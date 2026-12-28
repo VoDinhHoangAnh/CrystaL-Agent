@@ -1,6 +1,6 @@
 # Phase 2 Windows acceptance runbook
 
-**Current verdict is HOLD.** The operator reported R3 live inventory and controlled lifecycle results. Scoped policy review and verification, the real application lifecycle and the actual Runtime A/B/C benchmark are pending. Run the procedure only on the specifically approved isolated Windows VM. Preserve the same VM, execution account and stable fixture inputs throughout each comparison. Retain original logs and data in the protected VM. Share only reviewed and sanitized evidence.
+**Phase 2 final verdict: PASS; PR #2 is merged.** This document preserves the earlier inventory, lifecycle, and runtime acceptance procedure as a reproducibility record. Those accepted tests are not requested to be rerun by this repository cleanup. Any future lab execution must still use the specifically approved isolated Windows VM, preserve original logs and data in protected storage, and share only reviewed and sanitized evidence.
 
 ## 1. Approved inputs and identities
 

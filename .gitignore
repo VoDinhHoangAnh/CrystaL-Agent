@@ -58,7 +58,23 @@ node_modules/
 /Phase-2-*.zip
 
 !/lab/phase2/*.example.json
-!/lab/phase2/*.md
+!/lab/phase2/Phase-2-Final-Acceptance-Report.md
+!/lab/phase2/Data-Contract-and-SQLite-Migration.md
+!/lab/phase2/Scoped-Inventory-Acceptance.md
+!/lab/phase2/Live-03-Windows-Acceptance-Runbook.md
+!/lab/phase2/Runtime-Reproducibility-Runbook.md
+!/lab/phase2/Phase-2-Final-Native-Acceptance-Runbook.md
+
+# Keep raw Windows event exports and preparation packages outside source control
+*.evtx
+*.eventlog.xml
+*.raw.xml
+*.xml
+!/testdata/sysmon/*.xml
+*.zip
+**/runtime-state/
+**/private-vm/
+**/Benchmark-*/
 
 # Temporary phase reports and benchmark outputs at repository root
 /R[0-9]*-*.txt
